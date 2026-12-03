@@ -54,58 +54,115 @@ Button: PB15 onboard, active high.
        DEFAULT_BASE 20 -> 10,  SPEED_KFF 180 -> 360
        SPEED_KP 12 -> 24 (the error step is halved, so the gain doubles)
        SPEED_KI 5 stays (half the error, twice as often = same integral)
-       LINE_SPEED_DROP 2 -> 1 (it is in counts)
+       LINE_SPEED_DROP 2 -> 1 -> 0 (it is in counts)
    Time constants are written in ms and converted with CTRL_TICKS(), so
-   they keep their real meaning if the period changes again. */
+   they keep their real meaning if the period changes again.
+   The speed and steering amounts are also wrapped in SCALE(), so
+   CTRL_SCALE_PCT below lowers them all together. */
 #define CTRL_PERIOD_MS   5
 #define CTRL_TICKS(ms)   ((ms) / CTRL_PERIOD_MS)
 
+/* ---- one knob for "how fast / how hard it turns" ---------------------
+   Every speed and steering parameter below is written as its nominal
+   value wrapped in SCALE(), so this single percentage lowers the whole
+   set together and keeps their ratio (a slower car still turns with the
+   same authority relative to its speed):
+       100 = nominal, 80 = 20% slower and 20% gentler steering.
+   The nominal numbers are what the previous versions were tuned to; the
+   comment next to each one says what the value means at 100%. */
+#define CTRL_SCALE_PCT   80
+#define SCALE(v)         (((v) * CTRL_SCALE_PCT) / 100)
+
+/* ---- steering rate, on its own knob --------------------------------
+   CTRL_SCALE_PCT already scales the steering together with the speed.
+   TURN_SCALE_PCT trims the steering *rate* further without touching the
+   straight-line speed: it is applied on top of SCALE(), so the turn gain
+   is SCALE(50) * TURN_SCALE_PCT / 100.
+       100 = keep SCALE(50) = 40, 80 = 80% of that = 32 (in use),
+       20 = one fifth of that = 8.
+   Put it back to 100 to get the full scaled steering back. */
+#define TURN_SCALE_PCT   80
+#define TURN_SCALE(v)    (((v) * TURN_SCALE_PCT) / 100)
+
 /* ---- line sampling tick ----------------------------------------------
    The 5 probes are only 5 digital inputs, so they are read on their own
-   fast timer (TIM4) instead of once per control period: 1ms, i.e. 1kHz,
-   which is as fast as the TCRT5000 module itself can follow. The whole
-   steering decision (error -> speed/turn) runs there too, so a bend is
-   noticed within 1ms. TIM1 still applies the targets to the speed PI
-   every 5ms, because the encoder needs a few counts per tick to measure
-   speed with usable resolution. */
-#define LINE_PERIOD_MS   1
-#define LINE_TICKS(ms)   ((ms) / LINE_PERIOD_MS)
+   fast timer (TIM4) instead of once per control period. The chain is
+   72MHz / (719+1) = 100kHz, then / (9+1) = 10kHz: one sample every 100us,
+   which is about as fast as the TCRT5000 comparator can follow and about
+   as fast as this interrupt can run before it starts eating the main loop.
+   The whole steering decision (error -> speed/turn) runs inside it, so a
+   bend is noticed within 100us.
+   TIM1 still applies the targets to the speed PI every 5ms, because the
+   encoder needs a few counts per tick to measure speed with usable
+   resolution - that, not this sampling rate, is the real ceiling on how
+   fast the wheels can react. */
+#define LINE_TICK_HZ     10000                        /* line samples per second */
+#define LINE_TICKS(ms)   ((ms) * (LINE_TICK_HZ / 1000))/* 10 ticks per ms */
+#define LINE_TIM_PSC     719                          /* 72MHz / 720 = 100kHz */
 
 #define DEFAULT_SPEED_KP 24.0f
 #define DEFAULT_SPEED_KI 5.0f
 #define LEFT_RIGHT_SWAP  0       /* 0: A gets the left target, B gets the right target */
 #define START_STRAIGHT_TICKS CTRL_TICKS(300)  /* 300ms straight assist after start */
 #define ENC_A_DEBUG      0       /* 1 = temporary encoder A debug page; 0 = normal E/T/OA/OB page */
-#define DEFAULT_BASE     10
+#define DEFAULT_BASE     SCALE(10)   /* 10 counts/tick at 100% = straight speed */
 /* Steering authority.
    The line error is measured in "sensor slots": -2 = line two slots to the
    left of centre, +2 = two slots to the right, and half slots in between.
    turn100 is the right-wheel share (200 - turn100 = left wheel share), so
    turn100 > 100 turns left and < 100 turns right.
-   DEFAULT_LINE_KP is how much turn100 moves per slot of error: 50 means a
-   full two-slot error asks for turn100 = 0 / 200, i.e. the inner wheel
-   stops and the outer one runs at 2x - a pivot on the spot. Use 35-40 if
-   the car zig-zags from side to side, 50 for the tightest bends.
+   DEFAULT_LINE_KP is how much turn100 moves per slot of error: 50 at full
+   scale means a full two-slot error asks for turn100 = 0 / 200, i.e. the
+   inner wheel stops and the outer one runs at 2x - a pivot on the spot.
+   What is actually used is TURN_SCALE(SCALE(50)): 50 * 80% * 80% = 32, so
+   a full two-slot error asks for turn100 = 36 / 164, i.e. the outer wheel
+   runs about 4.5x the inner one instead of a full pivot.
    LINE_SPEED_DROP is how much of the mean speed is given up per slot of
    error. It is 0: turning needs wheel speed DIFFERENCE, not less speed,
    and slowing down first made the car run wide in every bend. Set it to
    1-2 only if the car is too fast for the track. */
-#define DEFAULT_LINE_KP  50
+#define DEFAULT_LINE_KP  TURN_SCALE(SCALE(50))  /* 50 nominal -> 40 -> 32 */
 #define LINE_TURN_MIN    0       /* clamp on turn100 (right-wheel share) */
 #define LINE_TURN_MAX    200
+/* Soft knee on the steering input. Full gain up to one probe slot of
+   error, half gain beyond it: the two outer sensors detecting the line
+   used to swing the wheels all the way (turn100 36 / 164), which throws
+   the nose around. With the knee they stop at 52 / 148 while small
+   errors keep exactly the same response. kp is untouched. */
+#define LINE_KNEE_ERR    10      /* one slot, in tenths of a slot */
+#define LINE_KNEE_DIV    2       /* slope beyond the knee: /2 = half gain */
 #define LINE_SPEED_DROP  0
 #define DEFAULT_TURN_SCALE 10
-#define LINE_LOST_STOP   LINE_TICKS(500)   /* 500ms */
+#define LINE_LOST_STOP   LINE_TICKS(1200)  /* 1200ms */
+/* Route memory (remember the path, go back to it after losing the line).
+   While the line is visible the car keeps the last 160ms of (distance,
+   sideways error). When the line disappears the stored trend says where
+   the route went, and the lost branch steers along that memory instead
+   of just coasting straight. See Path_* below.
+     PATH_LEN      samples kept (32 * 5ms = 160ms of route)
+     PATH_MIN_DS   minimum odometer span for a usable slope (counts)
+   LINE_MEM_TICKS  how long the memory steering is allowed to run
+   LINE_MEM_SPEED  mean speed while following the memory, counts/tick
+   LINE_MEM_KP     how hard it turns back onto the remembered route
+   LINE_MEM_MAX_ERR clamp on the predicted error, tenths of a slot */
+#define PATH_LEN          32
+#define PATH_MIN_DS       6
+#define LINE_MEM_SPEED    SCALE(8)    /* 8 at 100% */
+#define LINE_MEM_KP       SCALE(30)   /* 30 at 100% */
+#define LINE_MEM_MAX_ERR  30
 /* Line-lost coasting. The 5-way TCRT5000 is mounted with gaps between
    the probes, so the line really does sit "between" two sensors for a
    few samples, and a fast bend can also blank all five briefly. If the
    motor command is zeroed on the first blank sample the car stutters:
    stop for one tick, then the feed-forward yanks it back. Keep the last
    valid speed/turn for LINE_HOLD_TICKS so the car coasts on its own
-   forward momentum, then fade out smoothly until LINE_LOST_STOP.
+   forward momentum, then hands over to the remembered route for
+   LINE_MEM_RUN_MS, and stops after LINE_LOST_STOP.
    Raise LINE_HOLD_TICKS for a faster/heavier car, lower it if the car
-   over-runs tight turns. Must stay below LINE_LOST_STOP. */
-#define LINE_HOLD_TICKS  LINE_TICKS(200)   /* 200ms full-speed coast */
+   over-runs tight turns. */
+#define LINE_HOLD_TICKS  LINE_TICKS(500)   /* 500ms full-speed coast */
+#define LINE_MEM_RUN_MS  600               /* how long the memory steers, ms */
+#define LINE_MEM_TICKS   (LINE_HOLD_TICKS + LINE_TICKS(LINE_MEM_RUN_MS))
 #define LINE_REVERSE     0
 #define BUTTON_ACTIVE_LOW 0      /* onboard PB15 is active high */
 
@@ -181,6 +238,22 @@ static volatile int g_last_speed = 0;      /* last speed with the line seen */
 static volatile int g_last_turn100 = 100;  /* last turn ratio with the line seen */
 static u8 g_running = 0;
 
+/* Route memory: while the line is visible the car stores the pair
+   (own travelled distance, sideways error), i.e. a short piece of the
+   line it just followed. After the line disappears, the trend of that
+   piece says where the route went, so the car can steer back onto it
+   instead of coasting off into the outside of the turn. */
+static volatile s32 g_path_S = 0;    /* odometer, counts (both wheels) */
+static s32  path_S[PATH_LEN];
+static s16  path_e[PATH_LEN];
+static u8   path_i = 0;
+static u8   path_n = 0;
+static int  g_line_error10 = 0;      /* error10 of the latest good sample */
+static s16  g_mem_e_last = 0;        /* error10 when the line was lost */
+static s16  g_mem_slope = 0;         /* error10 per count, Q8 */
+static s32  g_mem_S_lost = 0;        /* odometer when the line was lost */
+static volatile u8 g_lost_mem = 0;   /* 1 = steering from the memory */
+
 static void OLED_ShowLineBits(u8 bits)
 {
     u8 i;
@@ -200,6 +273,78 @@ static u8 Reverse5(u8 s)
                 (s & 0x04) |
                 ((s & 0x08) >> 2) |
                 ((s & 0x10) >> 4));
+}
+
+/* ---------------------------------------------------------------------
+   Route memory ("remember the path, go back to it after losing the line")
+   ---------------------------------------------------------------------
+   The five probes only say "the line is one of five places right now";
+   once all five are white there is nothing to steer by. What we do have
+   is where the line was a moment ago, in the car's own frame:
+
+       S      distance driven  (average of the two encoders, counts)
+       e      sideways error   (error10, tenths of a probe slot)
+
+   Storing (S, e) every 5ms gives a short piece of the route. Between
+   the oldest and newest sample, de/dS is the tangent of the angle
+   between the car's heading and the line, so extrapolating past the
+   last sample while keeping that tangent reconstructs where the route
+   continues. Steering by that point is what "return to the route"
+   means for a car that can only see 5 binary sensors.
+
+   Everything is integer: S in counts, e in tenths, the slope in Q8.
+   ------------------------------------------------------------------- */
+
+static void Path_Reset(void)
+{
+    path_i = 0;
+    path_n = 0;
+    g_line_error10 = 0;
+    g_mem_e_last = 0;
+    g_mem_slope = 0;
+    g_mem_S_lost = 0;
+    g_lost_mem = 0;
+}
+
+/* Called from the 5ms loop while the line is visible. */
+static void Path_Record(void)
+{
+    path_S[path_i] = g_path_S;
+    path_e[path_i] = (s16)g_line_error10;
+    path_i = (u8)((path_i + 1) % PATH_LEN);
+    if (path_n < PATH_LEN)
+    {
+        path_n++;
+    }
+}
+
+/* Called on the first blank sample: freeze the trend of the route.
+   The buffer is filled by the (higher priority) TIM1 handler, so the
+   interrupt is masked for the few reads it takes to copy the ends out. */
+static void Path_Latch(void)
+{
+    u8  oldest;
+    u8  newest;
+    s32 dS;
+
+    g_mem_e_last = (s16)g_line_error10;
+    g_mem_S_lost = g_path_S;
+    g_mem_slope = 0;
+
+    TIM_ITConfig(TIM1, TIM_IT_Update, DISABLE);
+
+    if (path_n >= PATH_MIN_DS)
+    {
+        oldest = (u8)((path_i + PATH_LEN - path_n) % PATH_LEN);
+        newest = (u8)((path_i + PATH_LEN - 1) % PATH_LEN);
+        dS = path_S[newest] - path_S[oldest];
+        if (dS >= PATH_MIN_DS)
+        {
+            g_mem_slope = (s16)(((s32)(path_e[newest] - path_e[oldest]) * 256) / dS);
+        }
+    }
+
+    TIM_ITConfig(TIM1, TIM_IT_Update, ENABLE);
 }
 
 static void Heartbeat_Init(void)
@@ -242,9 +387,9 @@ static void Timer1_Init(u16 arr, u16 psc)
     TIM_Cmd(TIM1, ENABLE);
 }
 
-/* TIM4: the 1ms line-sampling tick. Lower preemption priority than TIM1,
-   so it can never delay the speed loop; TIM1 can interrupt it, which is
-   harmless because the two only meet through g_speed / g_turn100. */
+/* TIM4: the 100us line-sampling tick (10kHz). Lower preemption priority
+   than TIM1, so it can never delay the speed loop; TIM1 can interrupt it,
+   which is harmless because the two only meet through g_speed / g_turn100. */
 static void Timer4_Init(u16 arr, u16 psc)
 {
     TIM_TimeBaseInitTypeDef TIM_TimeBaseStructure;
@@ -279,6 +424,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     int count = 0;
     int error;
     int error10;
+    int steer10;
 
     if (LINE_REVERSE)
     {
@@ -300,23 +446,40 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
         *lost = 1;
         *err_out = g_last_line_error;
 
-        /* Coast instead of stopping on the first blank sample. */
+        /* First blank sample: freeze the route trend before the car has
+           moved away from the point where the line disappeared. */
+        if (g_lost_count == 0)
+        {
+            Path_Latch();
+            g_lost_mem = 1;
+        }
+
+        /* Coast for LINE_HOLD_TICKS, then follow the remembered route
+           back, then give up and stop. */
         if (g_lost_count < LINE_HOLD_TICKS)
         {
             *speed = g_last_speed;
             *turn100 = g_last_turn100;
         }
-        else if (g_lost_count < LINE_LOST_STOP)
+        else if (g_lost_mem && g_lost_count < LINE_MEM_TICKS)
         {
-            /* Fade out between the coast window and the 500ms timeout so
-               the wheels do not slam to zero. */
-            int remain = LINE_LOST_STOP - (int)g_lost_count;
-            int span = LINE_LOST_STOP - LINE_HOLD_TICKS;
-            *speed = (span > 0) ? (g_last_speed * remain / span) : 0;
-            *turn100 = g_last_turn100;
+            /* Where the route should be now: last known error plus the
+               remembered drift over the distance driven since the loss. */
+            int pred = (int)g_mem_e_last +
+                       (int)(((s32)g_mem_slope * (g_path_S - g_mem_S_lost)) >> 8);
+
+            if (pred > LINE_MEM_MAX_ERR)  pred = LINE_MEM_MAX_ERR;
+            if (pred < -LINE_MEM_MAX_ERR) pred = -LINE_MEM_MAX_ERR;
+
+            *speed = LINE_MEM_SPEED;
+            *turn100 = 100 - (LINE_MEM_KP * pred) / 10;
+            if (*turn100 < LINE_TURN_MIN) *turn100 = LINE_TURN_MIN;
+            if (*turn100 > LINE_TURN_MAX) *turn100 = LINE_TURN_MAX;
         }
         else
         {
+            /* The route memory says the line should be here and it is
+               not: stop instead of driving blind. */
             *speed = 0;
             *turn100 = 100;
         }
@@ -330,6 +493,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     error10 = (sum * 10) / count;
     error = error10 / 10;
     *err_out = error;
+    g_line_error10 = error10;   /* route memory stores the fine value */
 
     /* Steering: the mean speed is g_base (LINE_SPEED_DROP = 0), and the
        whole correction is in the wheel differential. Two probe slots of
@@ -338,7 +502,19 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     *speed = g_base - (LINE_SPEED_DROP * abs(error10)) / 10;
     if (*speed < 0) *speed = 0;
 
-    *turn100 = 100 - (g_line_kp * error10) / 10;
+    /* Half gain beyond one probe slot (see LINE_KNEE_ERR): the two outer
+       sensors no longer slam the wheels to a full differential. */
+    steer10 = error10;
+    if (steer10 > LINE_KNEE_ERR)
+    {
+        steer10 = LINE_KNEE_ERR + (steer10 - LINE_KNEE_ERR) / LINE_KNEE_DIV;
+    }
+    else if (steer10 < -LINE_KNEE_ERR)
+    {
+        steer10 = -LINE_KNEE_ERR + (steer10 + LINE_KNEE_ERR) / LINE_KNEE_DIV;
+    }
+
+    *turn100 = 100 - (g_line_kp * steer10) / 10;
     if (*turn100 < LINE_TURN_MIN) *turn100 = LINE_TURN_MIN;
     if (*turn100 > LINE_TURN_MAX) *turn100 = LINE_TURN_MAX;
 
@@ -349,9 +525,10 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     g_last_turn100 = *turn100;
 }
 
-/* 1ms tick: sample the five probes and run the whole steering decision.
-   Only six GPIO reads and a handful of integer ops, so 1kHz costs almost
-   nothing and the car sees a bend within a millisecond. */
+/* 100us tick (10kHz): sample the five probes and run the whole steering
+   decision. Only six GPIO reads and a handful of integer ops, so 10kHz
+   still costs a few percent of the CPU and the car sees a bend within a
+   tenth of a millisecond. */
 void TIM4_IRQHandler(void)
 {
     u8 lost;
@@ -377,6 +554,12 @@ void TIM4_IRQHandler(void)
         }
         else
         {
+            if (g_lost_count != 0)
+            {
+                /* Back on the line: the stored route is already behind
+                   the car, start a new one. */
+                Path_Reset();
+            }
             g_lost_count = 0;
             g_last_line_error = error;
         }
@@ -410,6 +593,14 @@ void TIM1_UP_IRQHandler(void)
         g_encB = (g_encB * SPD_SCALE_B) / 1000;
         g_encA_total += (u32)((g_encA >= 0) ? g_encA : -g_encA);
         g_encB_total += (u32)((g_encB >= 0) ? g_encB : -g_encB);
+
+        /* Odometer for the route memory: the two wheels averaged, so a
+           turn still advances the distance instead of cancelling out. */
+        g_path_S += (g_encA + g_encB) / 2;
+        if (g_lost_count == 0 && g_base != 0)
+        {
+            Path_Record();
+        }
 
         speed = g_speed;
         turn100 = g_turn100;
@@ -478,6 +669,8 @@ static void ToggleRun(void)
         g_start_ticks = 0;
         g_last_speed = 0;
         g_last_turn100 = 100;
+        g_path_S = 0;
+        Path_Reset();
         SpeedPID_Reset(&pidA);
         SpeedPID_Reset(&pidB);
         TIM3->CNT = 0;
@@ -491,6 +684,8 @@ static void ToggleRun(void)
         g_running = 0;
         g_base = 0;
         g_start_ticks = START_STRAIGHT_TICKS;
+        g_path_S = 0;
+        Path_Reset();
         SpeedPID_Reset(&pidA);
         SpeedPID_Reset(&pidB);
         Motor_Stop();
@@ -623,7 +818,7 @@ int main(void)
     OLED_Clear();
 
     Timer1_Init((u16)(CTRL_PERIOD_MS * 10 - 1), 7199);
-    Timer4_Init((u16)(LINE_PERIOD_MS * 10 - 1), 7199);
+    Timer4_Init((u16)(100000 / LINE_TICK_HZ - 1), LINE_TIM_PSC);  /* 100kHz / 10 = 10kHz */
 
     LOG("\r\nFire expansion line-follow\r\n");
     LOG("Motor: PB10/PB11/PA4/PA5/PB8/PB9\r\n");
