@@ -144,18 +144,32 @@ Button: PB15 onboard, active high.
 #define DEFAULT_TURN_SCALE 10
 #define LINE_LOST_STOP   LINE_TICKS(1200)  /* 1200ms */
 /* Route memory (remember the path, go back to it after losing the line).
-   While the line is visible the car keeps the last 160ms of (distance,
+   While the line is visible the car keeps the last 480ms of (distance,
    sideways error). When the line disappears the stored trend says where
    the route went, and the lost branch steers along that memory instead
    of just coasting straight. See Path_* below.
-     PATH_LEN      samples kept (32 * 5ms = 160ms of route)
-     PATH_MIN_DS   minimum odometer span for a usable slope (counts)
-   LINE_MEM_TICKS  how long the memory steering is allowed to run
-   LINE_MEM_SPEED  mean speed while following the memory, counts/tick
-   LINE_MEM_KP     how hard it turns back onto the remembered route
-   LINE_MEM_MAX_ERR clamp on the predicted error, tenths of a slot */
-#define PATH_LEN          32
+      PATH_LEN      samples kept (96 * 5ms = 480ms of route, ~7cm at the
+                    current speed - long enough to hold a whole bend)
+      PATH_MIN_DS   minimum odometer span for a usable slope (counts) */
+#define PATH_LEN          96
 #define PATH_MIN_DS       6
+/* The return-to-route slope is measured across the whole memory, so the
+   chord is long and its direction is the bend's, not one sample's noise.
+   The anticipation slope uses only the recent tail: a long window would
+   average away a tight corner and steer late. */
+#define PATH_SLOPE_PTS    PATH_LEN   /* 480ms: used when the line is lost */
+#define PATH_TREND_PTS    48         /* 240ms: used while following it */
+/* Anticipation from the remembered route. Every steering command adds the
+   drift of the recent route, evaluated LINE_TREND_LOOKAHEAD counts
+   ahead of the nose: the car starts correcting a bend before the error has
+   built up, instead of after. 0 in LINE_TREND_LOOKAHEAD disables it. */
+#define LINE_TREND_LOOKAHEAD  32   /* odometer counts (~20ms of travel) */
+#define LINE_TREND_MAX    10       /* clamp, tenths of a probe slot */
+/* Line-lost memory steering:
+     LINE_MEM_TICKS    how long it is allowed to run (after the coast)
+     LINE_MEM_SPEED    mean speed while following the memory, counts/tick
+     LINE_MEM_KP       how hard it turns back onto the remembered route
+     LINE_MEM_MAX_ERR  clamp on the predicted error, tenths of a slot */
 #define LINE_MEM_SPEED    SCALE(8)    /* 8 at 100% */
 #define LINE_MEM_KP       SCALE(30)   /* 30 at 100% */
 #define LINE_MEM_MAX_ERR  30
@@ -259,7 +273,8 @@ static u8   path_i = 0;
 static u8   path_n = 0;
 static int  g_line_error10 = 0;      /* error10 of the latest good sample */
 static s16  g_mem_e_last = 0;        /* error10 when the line was lost */
-static s16  g_mem_slope = 0;         /* error10 per count, Q8 */
+static s16  g_mem_slope = 0;         /* error10 per count, Q8, long window */
+static s16  g_trend_slope = 0;       /* error10 per count, Q8, short window */
 static s32  g_mem_S_lost = 0;        /* odometer when the line was lost */
 static volatile u8 g_lost_mem = 0;   /* 1 = steering from the memory */
 static volatile u16 g_pulse_phase = 0;  /* chopped-steering phase counter */
@@ -305,6 +320,37 @@ static u8 Reverse5(u8 s)
    Everything is integer: S in counts, e in tenths, the slope in Q8.
    ------------------------------------------------------------------- */
 
+/* Tangent of the remembered route: de/dS in Q8, over the last `pts`
+   samples of the ring buffer. Refreshed on every sample (5ms), so each
+   new steering command looks at the route of the last 480ms; Path_Latch
+   only has to freeze the point where the line disappeared. */
+static s16 Path_Slope_Over(u8 pts)
+{
+    u8  oldest;
+    u8  newest;
+    s32 dS;
+
+    if (path_n < PATH_MIN_DS)
+    {
+        return 0;
+    }
+
+    if (pts > path_n)
+    {
+        pts = (u8)path_n;
+    }
+
+    oldest = (u8)((path_i + PATH_LEN - pts) % PATH_LEN);
+    newest = (u8)((path_i + PATH_LEN - 1) % PATH_LEN);
+    dS = path_S[newest] - path_S[oldest];
+    if (dS < PATH_MIN_DS)
+    {
+        return 0;
+    }
+
+    return (s16)(((s32)(path_e[newest] - path_e[oldest]) * 256) / dS);
+}
+
 static void Path_Reset(void)
 {
     path_i = 0;
@@ -312,6 +358,7 @@ static void Path_Reset(void)
     g_line_error10 = 0;
     g_mem_e_last = 0;
     g_mem_slope = 0;
+    g_trend_slope = 0;
     g_mem_S_lost = 0;
     g_lost_mem = 0;
 }
@@ -326,6 +373,12 @@ static void Path_Record(void)
     {
         path_n++;
     }
+
+    /* Refresh both slopes before the next command is issued: the long one
+       is what the lost branch extrapolates, the short one is the trend the
+       normal steering anticipates with. */
+    g_mem_slope = Path_Slope_Over(PATH_SLOPE_PTS);
+    g_trend_slope = Path_Slope_Over(PATH_TREND_PTS);
 }
 
 /* Called on the first blank sample: freeze the trend of the route.
@@ -333,26 +386,13 @@ static void Path_Record(void)
    interrupt is masked for the few reads it takes to copy the ends out. */
 static void Path_Latch(void)
 {
-    u8  oldest;
-    u8  newest;
-    s32 dS;
+    /* The slope is already refreshed by Path_Record every 5ms; freezing
+       it again here from a half-updated buffer would only add jitter.
+       Mask TIM1 so e_last / S_lost are taken from one clean 5ms tick. */
+    TIM_ITConfig(TIM1, TIM_IT_Update, DISABLE);
 
     g_mem_e_last = (s16)g_line_error10;
     g_mem_S_lost = g_path_S;
-    g_mem_slope = 0;
-
-    TIM_ITConfig(TIM1, TIM_IT_Update, DISABLE);
-
-    if (path_n >= PATH_MIN_DS)
-    {
-        oldest = (u8)((path_i + PATH_LEN - path_n) % PATH_LEN);
-        newest = (u8)((path_i + PATH_LEN - 1) % PATH_LEN);
-        dS = path_S[newest] - path_S[oldest];
-        if (dS >= PATH_MIN_DS)
-        {
-            g_mem_slope = (s16)(((s32)(path_e[newest] - path_e[oldest]) * 256) / dS);
-        }
-    }
 
     TIM_ITConfig(TIM1, TIM_IT_Update, ENABLE);
 }
@@ -435,6 +475,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     int error;
     int error10;
     int steer10;
+    int trend10;
 
     if (LINE_REVERSE)
     {
@@ -523,6 +564,13 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     {
         steer10 = -LINE_KNEE_ERR + (steer10 + LINE_KNEE_ERR) / LINE_KNEE_DIV;
     }
+
+    /* Every command also looks at the route of the last 160ms: add the
+       drift it implies, so a bend is anticipated instead of chased. */
+    trend10 = (int)(((s32)g_trend_slope * LINE_TREND_LOOKAHEAD) >> 8);
+    if (trend10 > LINE_TREND_MAX)  trend10 = LINE_TREND_MAX;
+    if (trend10 < -LINE_TREND_MAX) trend10 = -LINE_TREND_MAX;
+    steer10 += trend10;
 
     *turn100 = 100 - (g_line_kp * steer10) / 10;
     if (*turn100 < LINE_TURN_MIN) *turn100 = LINE_TURN_MIN;
@@ -909,6 +957,10 @@ int main(void)
             OLED_ShowString(1, 1, "L:");
             OLED_ShowHexNum(1, 4, g_line, 2);
             OLED_ShowLineBits(g_line);
+            /* Route tangent in Q8: the anticipation value while following
+               the line, the longer memory value once it is lost. */
+            OLED_ShowString(1, 12, "S");
+            OLED_ShowSignedNum(1, 13, g_lost_mem ? g_mem_slope : g_trend_slope, 4);
 
 #if ENC_A_DEBUG
             /* Temporary page: A/B speeds, raw PB0/PB1, per-channel edges. */
