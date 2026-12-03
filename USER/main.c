@@ -131,6 +131,15 @@ Button: PB15 onboard, active high.
    errors keep exactly the same response. kp is untouched. */
 #define LINE_KNEE_ERR    10      /* one slot, in tenths of a slot */
 #define LINE_KNEE_DIV    2       /* slope beyond the knee: /2 = half gain */
+/* Chopped steering: instead of holding the computed turn forever, the
+   car turns for LINE_PULSE_TURN_MS and then runs straight for
+   LINE_PULSE_STRAIGHT_MS, repeating. Average correction is the duty
+   cycle, so the defaults (80 / 40) turn about two thirds as hard but in
+   distinct bursts, which stops one long correction from dragging the
+   nose across the track. Bypassed entirely while an outer probe sees
+   the line. Set LINE_PULSE_STRAIGHT_MS to 0 for continuous steering. */
+#define LINE_PULSE_TURN_MS      80
+#define LINE_PULSE_STRAIGHT_MS  40
 #define LINE_SPEED_DROP  0
 #define DEFAULT_TURN_SCALE 10
 #define LINE_LOST_STOP   LINE_TICKS(1200)  /* 1200ms */
@@ -253,6 +262,7 @@ static s16  g_mem_e_last = 0;        /* error10 when the line was lost */
 static s16  g_mem_slope = 0;         /* error10 per count, Q8 */
 static s32  g_mem_S_lost = 0;        /* odometer when the line was lost */
 static volatile u8 g_lost_mem = 0;   /* 1 = steering from the memory */
+static volatile u16 g_pulse_phase = 0;  /* chopped-steering phase counter */
 
 static void OLED_ShowLineBits(u8 bits)
 {
@@ -520,9 +530,31 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
 
     if (*speed < 0) *speed = 0;
 
-    /* Remember the last valid target for the line-lost coast window. */
+    /* Remember the last valid target for the line-lost coast window: the
+       smooth value, not the chopped one, so the coast keeps the steering
+       intent instead of whatever half of the pulse happened to be last. */
     g_last_speed = *speed;
     g_last_turn100 = *turn100;
+
+    /* Chopped steering: turn a while, run straight a while. An outer
+       probe seeing the line means the car is already at the edge and
+       needs continuous authority, so the chop is bypassed there. */
+    if ((black & 0x11) == 0 && LINE_PULSE_STRAIGHT_MS > 0)
+    {
+        g_pulse_phase++;
+        if (g_pulse_phase >= LINE_TICKS(LINE_PULSE_TURN_MS + LINE_PULSE_STRAIGHT_MS))
+        {
+            g_pulse_phase = 0;
+        }
+        if (g_pulse_phase >= LINE_TICKS(LINE_PULSE_TURN_MS))
+        {
+            *turn100 = 100;   /* straight phase of the cycle */
+        }
+    }
+    else
+    {
+        g_pulse_phase = 0;
+    }
 }
 
 /* 100us tick (10kHz): sample the five probes and run the whole steering
@@ -557,8 +589,10 @@ void TIM4_IRQHandler(void)
             if (g_lost_count != 0)
             {
                 /* Back on the line: the stored route is already behind
-                   the car, start a new one. */
+                   the car, start a new one, and restart the steering
+                   cycle from its turn phase. */
                 Path_Reset();
+                g_pulse_phase = 0;
             }
             g_lost_count = 0;
             g_last_line_error = error;
@@ -669,6 +703,7 @@ static void ToggleRun(void)
         g_start_ticks = 0;
         g_last_speed = 0;
         g_last_turn100 = 100;
+        g_pulse_phase = 0;
         g_path_S = 0;
         Path_Reset();
         SpeedPID_Reset(&pidA);
