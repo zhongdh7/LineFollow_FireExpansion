@@ -1,0 +1,13 @@
+# Keil / MDK build output
+OBJ/*
+!OBJ/Minibalance.hex
+USER/Listings/
+
+# Keil per-user editor and debugger state (contains window layout, breakpoints)
+*.uvguix.*
+*.uvoptx
+*.bak
+
+# Windows noise
+Thumbs.db
+desktop.ini
