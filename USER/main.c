@@ -38,6 +38,14 @@ Reserved:
 
 Heartbeat: PA1 red LED.
 Button: PB15 onboard, active high.
+
+TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
+    The car follows the one and only line from S, and at ~3850mm it stops
+    correcting and drives a locked straight run into area E, then brakes and
+    holds. Arrival is decided by ODOMETRY, not by a stop line: E has no stop
+    line (rule explanation (7)); the only black line it crosses after J3 is
+    the J3 junction itself, which is used as a mileage cross-check only.
+    See the "Task layer" section below for the numbers and the reasoning.
 **************************************************************************/
 
 #define USE_SERIAL       0      /* OLED is the debug display; PA9/PA10 stay unused */
@@ -131,6 +139,49 @@ Button: PB15 onboard, active high.
    errors keep exactly the same response. kp is untouched. */
 #define LINE_KNEE_ERR    10      /* one slot, in tenths of a slot */
 #define LINE_KNEE_DIV    2       /* slope beyond the knee: /2 = half gain */
+
+/* ---- 误差一阶低通（治直线抖动） --------------------------------------
+   5 路数字探头在"线正好压在两个探头之间"时，读数会在相邻两档之间来回跳，
+   一档就是 error10 的 10 个单位（半个槽是 5）。控制律跑在 100µs 一拍上，
+   但真正下发到速度环的是每 5ms 那一刻的瞬时值——等于从 50 个采样里随机挑一个
+   当平均值用，于是直线上左右轮目标在 8/8 和 6/9 之间来回蹦，车就抖。
+   这里加一阶低通，时间常数按"除数 × 100µs"算、而不是按采样个数算，换控制
+   周期时只改这个除数：
+       τ ≈ LINE_ERR_FILT_DIV × 0.1ms = 64 × 0.1ms = 6.4ms
+   0.21m/s 下 6.4ms 只走 1.3mm，远小于探头间距，所以几乎不引入转向迟滞。
+   状态存 Q8（error10 << 8），避免整数除法把小于除数的差值抹成 0（死区）。
+   LINE_ERR_FILT_DIV = 1 表示直通，即关闭滤波。 */
+#define LINE_ERR_FILT_DIV  64
+
+/* ---- 轮速目标上限（教程里唯一真正值得抄的工程细节） ------------------
+   目标单位是"每 5ms 的编码器计数"，速度环用 SPEED_KFF 把它换成 PWM：
+       目标 8 计数/拍 → 360 × 8 = 2880 PWM（标称直行速度，占空比 41%）
+   目标一旦超过 PWM_MAX / SPEED_KFF = 7000 / 360 = 19，桥也输出不了这么多，
+   增量式 PI 会顶着限幅继续积分（windup），等目标回落时就会过冲一下。
+   19 计数/拍 = 3800 计数/s ≈ 0.50m/s，是标称值的两倍，正常循迹永远碰不到；
+   这一步是防"改参数/改标定把 base 调大"时的失控。下限 0 在同一处钳。 */
+#define LINE_TARGET_MAX  (PWM_MAX / 360)   /* 19 counts/tick，360 = SPEED_KFF */
+
+/* ---- 基线兼容开关（2026-12-04，t32） ----------------------------------
+   用户反馈"改完的循迹手感不如开启 Agent_teams 之前那个存档"。t31 拿
+   `6f247d3`（存档提交）逐值对照过：普通循迹的差异只有下面三处，前两处
+   在 5ms 速度环里，第三处在 100µs 转向中断里。全部做成宏，默认 = 当前
+   版本（t18 三项手感 + t23 健壮性），三行一起改即回到 6f247d3：
+
+     LINE_COAST_EXTRAP   丢线后 0~500ms 的滑行段
+                           0 = 按记忆斜率继续打舵（当前，治弯里丢线冲出去）
+                           1 = 冻结丢线瞬间的舵角（6f247d3 的惯性滑行）
+     LINE_ERR_FILT_DIV   误差一阶低通（见上面的注释）
+                           64 = 开（当前）；改 1 = 直通（6f247d3 没有低通）
+     LINE_TARGET_MAX     进速度环前的目标上限
+                           19 = 开（当前）；改 200 = 等效关闭（6f247d3 无钳位）
+
+   注意：起步段不在此开关覆盖范围内。6f247d3 是"上电后 300ms 定时直行"，
+   现在由任务机的 200mm 里程屏蔽接管（main.c 里 TASK_FOLLOW && odo<200），
+   要把 300ms 塞回来必须动 E 状态机，不在本次范围内。
+   改完必须重新编译（Keil -r 全量），Program Size 会跟着变。 */
+#define LINE_COAST_EXTRAP  0   /* 0 = 记忆外推（当前）, 1 = 冻结舵角（6f247d3） */
+
 /* Chopped steering: instead of holding the computed turn forever, the
    car turns for LINE_PULSE_TURN_MS and then runs straight for
    LINE_PULSE_STRAIGHT_MS, repeating. Average correction is the duty
@@ -209,6 +260,136 @@ Button: PB15 onboard, active high.
    Set back to 0 for normal line following. */
 #define MOTOR_TEST       0
 
+/* ====================== Task layer: S -> E, park ======================
+   Competition basic requirement (1), worth 10 points. What the rules ask
+   for, verbatim from B题规则_全文.txt:84-86 and the field notes:
+     - the whole car stops inside area E,
+     - a sound or light prompt is given,
+     - the run is <= 45s from the start key and nobody touches the car,
+     - the car's projection stays inside the red border.
+   "The whole body must cross the black stop line" appears only in basic
+   requirement (3) (areas A-D). Area E has NO stop line at all - rule
+   explanation (7) says so, and the map confirms it: the nearest black line
+   is 379mm behind the bag centre, while E is 400mm deep.
+   So arrival cannot be triggered by "all five probes black". It is decided
+   by odometry, with the J3 junction full-black event as a cross-check.
+
+   Geometry (read off the field drawing, 1px = 0.35278mm, car 250x200mm).
+   NOTE ON THE RULER (t8): the drawing can be measured two ways that differ
+   by 4.25% - an 8-neighbour pixel skeleton reads 4141mm from S to J3, while
+   the sigma=8mm smoothed centre line reads 3972mm. The smoothed one is the
+   true arc length (the pixel skeleton over-counts every diagonal by up to
+   8.2%; three independent checks agree with the smooth value to +-1.5%:
+   bottom straight 1031 vs 1033 analytic, U-turn 860 vs 871 analytic,
+   main stem 915 vs 907 analytic while the pixel ruler says 998 there).
+   ALL constants below are true millimetres from the smoothed centre line.
+   Mixing the two rulers is what put the old stop 50mm outside the far wall.
+     S (211,2918) -> straight 1031 -> U turn R~300 x 860 -> west 332 ->
+     S-bend 450 -> left arc R~900 x 1015 -> straight 249
+       = cut point at 3847mm (nominal 3850) along the centre line, (737,1173).
+     At the cut point the nose is already at 25.4deg, the axis of the E
+     niche is 25.44deg, so no extra steering is needed: lock both wheels
+     equal and drive 480mm; the car centre then sits on the bag centre
+     (1170,967). The cut point has a tolerance band of 3775..3900mm: a late
+     cut only costs fore/aft room (the heading barely moves, +-75mm of cut
+     moves it 0.1deg) because this stretch of route is straight.
+     The straight run crosses the J3 junction at 125.0mm after the cut (J3
+     sits at 3970mm, i.e. 120mm past the nominal cut). There the sensor row
+     is square to the black line (the stem runs at 90.0deg to the heading),
+     so all five probes go black for one sweep - the same signature as the
+     A-D stop lines. That is why it can only be a cross-check: stopping
+     there would leave the car 355mm short of the bag centre, and using it
+     to "find the line again" would drag the nose into the CD/AB edges.
+     Distance from the cut point to the far wall of E is 679.4mm; the mouth
+     line is 279.6mm out (odometer 4127), so the bag centre at 4330mm is
+     200mm inside the mouth - which is also the fore/aft centre of the
+     400mm-deep niche, i.e. the stop point has +-75mm of room either way
+     (with the car centre on the bag centre: nose at 480+125 = 605mm from
+     the cut, still 74mm short of the far wall at 679.4mm; tail at
+     480-125 = 355mm from the cut, 75mm inside the mouth line).
+
+   Everything here is per control tick / per count, so the numbers stay
+   valid if CTRL_PERIOD_MS changes. */
+
+/* ---- odometry --------------------------------------------------------
+   One count is 1/1560 of a wheel revolution on a 65mm wheel:
+       pi * 65mm / 1560 = 130.9um ~= 131um
+   The 0.07% rounding error is 3mm over the 4.5m course, far below the 4.25%
+   spread between the two ways the drawing can be measured (4141mm via the
+   pixel skeleton vs 3972mm via the smoothed centre line - see the ruler note
+   above; 131um is the value for the 65mm wheel either way). The scale that
+   matters is CALIBRATION: push the car straight by hand for exactly one
+   metre with the motors off, read "A:"/"B:" on OLED line 4, and set
+   UM_PER_COUNT to 2000000 / (dSA + dSB) (round to the nearest unit).
+   Do not run the task before that - 2% on 4.3m is 86mm, and E only has
+   +-75mm of fore/aft room. */
+/* (65mm wheel, 13-line encoder x4 = 1560 counts/rev through the 30:1 box;
+   those two numbers only live in this comment so that no dead macro sits in
+   the file - the value that gets calibrated is UM_PER_COUNT below.) */
+#define UM_PER_COUNT            131     /* 130.9 rounded; re-derive per car */
+/* B4: if pushing the car forward makes the odometer count DOWN, set this to
+   -1 instead of editing any logic. Sign check: push 200mm by hand and watch
+   "D:" on OLED line 2 - it must grow. */
+#define ODO_SIGN                (+1)
+/* The odometer accumulates the RAW SUM of both wheels (before SPD_SCALE_A/B,
+   so wheel-speed balancing cannot skew the distance) and no division happens
+   inside the loop, so the old (A+B)/2 truncation - ~29mm short over the 4.5m
+   course, i.e. a stop point shifted backwards - cannot accumulate either.
+   mm = sum * UM_PER_COUNT / 2000, the /2 undoing the two-wheel sum; +1000
+   makes it round to nearest instead of truncating. 32-bit overflow would need
+   sum > 16.4e6 counts (~1km), the course is 4.5m. */
+#define ODO_MM(sum2)            ((((sum2) * UM_PER_COUNT) + 1000) / 2000)
+
+/* ---- course constants (mm of centre-line travel from the start line) ---
+   TRUE millimetres on the sigma=8mm smoothed centre line (t8 conclusion,
+   +-1.5%). Do not re-derive them from the pixel skeleton: that ruler reads
+   4.25% long, and the old 4000/479 pair derived from it parked the car
+   centre ~50mm past the far wall of E, i.e. outside the field.
+   The J3 window is the only number that is not a pure distance: it is a
+   +-2.6% band around E_J3_MM. */
+#define START_MASK_MM     200   /* ignore black events for the first 200mm   */
+#define E_CUT_MM         3850   /* stop correcting, lock the wheels straight */
+#define E_RUN_MM          480   /* cut point -> bag centre (479.5 true)      */
+#define E_J3_MM          3970   /* J3 junction (3972 true)                   */
+#define E_J_WIN_MM        105   /* +-2.6% of E_J3_MM: 1.5% ruler + 1% calib  */
+#define E_J_WIN_LO       (E_J3_MM - E_J_WIN_MM)      /* 3865 */
+#define E_J_WIN_HI       (E_J3_MM + E_J_WIN_MM)      /* 4075 */
+#define E_J_TO_STOP_MM    355   /* J3 -> bag centre = 479.5 - 125.0          */
+/* Short brake at 0.21m/s still travels ~15-25mm, so trigger the brake this
+   much before the target. Tune on the floor with a tape measure. */
+#define E_BRAKE_LEAD_MM    20
+/* Failsafe: if the odometer never reports the stop, kill the drive here.
+   With the cut at 3850 the E mouth line sits at odometer 4127 (279.6mm past
+   the true cut at 3847) and the far wall at 4527. The car front is 125mm
+   ahead of the odometer point, so at 4370 the front is 645mm past the cut
+   and 34mm short of the far wall. t8 derives the limit from the other side:
+   the projection must keep >=10mm inside the red border after masking, which
+   needs <=4382; minus the 20mm brake lead and 15mm of slack gives 4370.
+   A late J3 re-anchor is clamped to this value (Task_SetStopOdo), so the
+   guard is never the thing that ends a planned stop: the arrival test runs
+   first in the same tick and this only catches a target that was never
+   reached. */
+#define E_MAX_MM         4370
+#define TASK_TIMEOUT_TICKS  (45000 / CTRL_PERIOD_MS)  /* 45s = 9000 ticks */
+/* The J event needs 4 of 5 probes black for 3 control ticks in a row.
+   It sweeps the band in ~140ms at 0.21m/s, i.e. ~28 ticks, so 3 is a
+   debounce, not a rate limit. */
+#define J_BLACK_MIN        4
+#define J_HITS_NEEDED      3
+
+/* ---- task state ------------------------------------------------------ */
+typedef enum
+{
+    TASK_IDLE = 0,   /* not started / already reported                       */
+    TASK_FOLLOW,     /* follow the line, odometer below E_CUT_MM             */
+    TASK_STRAIGHT,   /* locked straight run from the cut point               */
+    TASK_BRAKE,      /* braking + holding; TIM1 must not touch the bridge    */
+    TASK_DONE,       /* parked inside E, prompt given                        */
+    TASK_TIMEOUT,    /* 45s expired                                          */
+    TASK_OVERMILE,   /* ran past E_MAX_MM without stopping                   */
+    TASK_ABORT       /* stopped by hand from the key                         */
+} TaskPhase;
+
 
 #if USE_SERIAL
 #include <stdio.h>
@@ -232,8 +413,14 @@ Button: PB15 onboard, active high.
    Every pattern now goes through the formula, so the steering is
    proportional and consistent from one probe slot of error to two. */
 
-SpeedPID pidA;
-SpeedPID pidB;
+/* Shared with the 5ms TIM1 handler: the speed loop reads and rewrites the
+   whole struct (floats included) every tick, while the main loop resets it
+   when a run starts. volatile keeps the compiler from caching fields in a
+   register across the ISR; the main-loop resets additionally run inside a
+   TIM1 update-interrupt mask (see Task_Start) so a float store is never
+   torn by the ISR landing in the middle of it. */
+volatile SpeedPID pidA;
+volatile SpeedPID pidB;
 
 volatile int g_base = 0;
 volatile int g_line_kp = DEFAULT_LINE_KP;
@@ -256,7 +443,7 @@ volatile u16 g_start_ticks = START_STRAIGHT_TICKS;
 
 static float g_speed_kp = DEFAULT_SPEED_KP;
 static float g_speed_ki = DEFAULT_SPEED_KI;
-static int g_last_line_error = 0;
+static volatile int g_last_line_error = 0;  /* written by TIM4, read below */
 static volatile int g_last_speed = 0;      /* last speed with the line seen */
 static volatile int g_last_turn100 = 100;  /* last turn ratio with the line seen */
 static u8 g_running = 0;
@@ -266,19 +453,45 @@ static u8 g_running = 0;
    line it just followed. After the line disappears, the trend of that
    piece says where the route went, so the car can steer back onto it
    instead of coasting off into the outside of the turn. */
+/* The buffer below is touched by both timer handlers: TIM4 appends to it
+   (Path_Record / Path_Latch / Path_Reset from the 10kHz loop) and TIM1
+   reads it (Path_Record runs from the 5ms loop as well, and reads
+   g_line_error10 and the ring indices). TIM1 preempts TIM4, so the whole
+   ring must be volatile and every reset must run inside a TIM1 mask —
+   see Path_Reset(). */
 static volatile s32 g_path_S = 0;    /* odometer, counts (both wheels) */
-static s32  path_S[PATH_LEN];
-static s16  path_e[PATH_LEN];
-static u8   path_i = 0;
-static u8   path_n = 0;
-static int  g_line_error10 = 0;      /* error10 of the latest good sample */
-static s16  g_mem_e_last = 0;        /* error10 when the line was lost */
-static s16  g_mem_slope = 0;         /* error10 per count, Q8, long window */
-static s16  g_trend_slope = 0;       /* error10 per count, Q8, short window */
-static s32  g_mem_S_lost = 0;        /* odometer when the line was lost */
+static volatile s32  path_S[PATH_LEN];
+static volatile s16  path_e[PATH_LEN];
+static volatile u8   path_i = 0;
+static volatile u8   path_n = 0;
+static volatile int  g_line_error10 = 0;      /* error10 of the latest good sample */
+static volatile s16  g_mem_e_last = 0;        /* error10 when the line was lost */
+static volatile s16  g_mem_slope = 0;         /* error10 per count, Q8, long window */
+static volatile s16  g_trend_slope = 0;       /* error10 per count, Q8, short window */
+static volatile s32  g_mem_S_lost = 0;        /* odometer when the line was lost */
 static volatile u8 g_lost_mem = 0;   /* 1 = steering from the memory */
 static volatile u16 g_pulse_phase = 0;  /* chopped-steering phase counter */
+/* 误差低通状态，Q8 定点：值 = 滤波后的 error10 × 256。见 LINE_ERR_FILT_DIV。
+   TIM4 里每拍更新（10kHz），Task_Start（主循环）清零，所以是 volatile；
+   单字 32 位对齐写是原子的，主循环的清零不需要额外屏蔽。 */
+static volatile s32 g_err_filt_q8 = 0;
 
+/* Task layer state. */
+static volatile TaskPhase g_task_phase = TASK_IDLE;
+static volatile u8  g_task_active = 0;   /* 1 while FOLLOW/STRAIGHT         */
+static volatile u8  g_task_stop_req = 0; /* 1 = main loop must park + prompt*/
+static volatile u8  g_task_led_hold = 0; /* 1 = main loop must not blink PA1*/
+static volatile s32 g_odo_counts = 0;    /* signed, LEFT + RIGHT raw counts    */
+static volatile u32 g_task_ticks = 0;    /* 5ms ticks since the start key    */
+static volatile u8  g_black_now = 0;     /* black probes in the last tick    */
+static volatile u8  g_black_hits = 0;    /* consecutive >=4-black ticks      */
+static volatile u8  g_j_seen = 0;        /* J3 cross-check latched           */
+static volatile u8  g_cut_done = 0;      /* 1 once the straight run started  */
+static volatile s32 g_cut_odo_mm = 0;
+static volatile s32 g_stop_odo_mm = 0;   /* odometer at which to brake       */
+static volatile s32 g_j_odo_mm = -1;     /* odometer when J3 was seen        */
+
+#if ENC_A_DEBUG
 static void OLED_ShowLineBits(u8 bits)
 {
     u8 i;
@@ -290,6 +503,7 @@ static void OLED_ShowLineBits(u8 bits)
         OLED_ShowChar(1, 7 + i, (char)('0' + ((bits >> i) & 1)));
     }
 }
+#endif
 
 static u8 Reverse5(u8 s)
 {
@@ -351,8 +565,31 @@ static s16 Path_Slope_Over(u8 pts)
     return (s16)(((s32)(path_e[newest] - path_e[oldest]) * 256) / dS);
 }
 
+/* ---- TIM1 update-interrupt guard --------------------------------------
+   The route ring is written from both timer handlers, so a writer that is
+   not TIM1 has to keep TIM1 out while it stores. Save/restore instead of a
+   bare disable, because Path_Reset() is itself called from Task_Start()
+   inside such a mask: a nested ENABLE would reopen the window early. */
+static int Tim1_IT_Mask(void)
+{
+    int was = (TIM1->DIER & TIM_DIER_UIE) ? 1 : 0;
+
+    TIM_ITConfig(TIM1, TIM_IT_Update, DISABLE);
+    return was;
+}
+
+static void Tim1_IT_Restore(int was)
+{
+    if (was)
+    {
+        TIM_ITConfig(TIM1, TIM_IT_Update, ENABLE);
+    }
+}
+
 static void Path_Reset(void)
 {
+    int was = Tim1_IT_Mask();
+
     path_i = 0;
     path_n = 0;
     g_line_error10 = 0;
@@ -361,6 +598,8 @@ static void Path_Reset(void)
     g_trend_slope = 0;
     g_mem_S_lost = 0;
     g_lost_mem = 0;
+
+    Tim1_IT_Restore(was);
 }
 
 /* Called from the 5ms loop while the line is visible. */
@@ -395,6 +634,286 @@ static void Path_Latch(void)
     g_mem_S_lost = g_path_S;
 
     TIM_ITConfig(TIM1, TIM_IT_Update, ENABLE);
+}
+
+/* ======================= task layer helpers ========================== */
+
+static const char *Task_PhaseName(TaskPhase p)
+{
+    switch (p)
+    {
+        case TASK_FOLLOW:   return "LINE";
+        case TASK_STRAIGHT: return "STRT";
+        case TASK_BRAKE:    return "BRAK";
+        case TASK_DONE:     return "DONE";
+        case TASK_TIMEOUT:  return "TMOUT";
+        case TASK_OVERMILE: return "EMAX";
+        case TASK_ABORT:    return "ABORT";
+        default:            return "IDLE";
+    }
+}
+
+static s32 Task_OdoMm(void)
+{
+    return ODO_MM(g_odo_counts);
+}
+
+/* Plan where to brake. Clamped to E_MAX_MM: a re-anchor near the top of the
+   J3 window asks for odo+355-20, which can land past the guard; without the
+   clamp the target would sit beyond the reachable mileage and the safety net
+   would end the run as OVERMILE instead of DONE at 4370. */
+static void Task_SetStopOdo(s32 mm)
+{
+    if (mm > E_MAX_MM)
+    {
+        mm = E_MAX_MM;
+    }
+    g_stop_odo_mm = mm;
+}
+
+/* Black probes in one sample. The probes read white = 1, black = 0. */
+static u8 Black_Count(u8 line)
+{
+    u8 v = (u8)((~line) & 0x1F);
+    u8 n = 0;
+
+    while (v != 0)
+    {
+        n = (u8)(n + (v & 1));
+        v >>= 1;
+    }
+    return n;
+}
+
+/* Bring the car back to a known state and start the run. Motor_Hold() took
+   PB10/PB11 away from TIM2 for the previous "parked" state, so hand them
+   back to the timer first. */
+static void Task_Start(void)
+{
+    int was;
+
+    pwm_init(7199, 0);
+    Motor_Stop();
+
+    /* Everything below is state the 5ms handler also touches (PID floats,
+       route ring, odometer, task phase). Mask TIM1 for the handful of
+       stores; Path_Reset() nests its own mask, which is why the guard is
+       save/restore. */
+    was = Tim1_IT_Mask();
+
+    g_running = 1;
+    g_base = DEFAULT_BASE;
+    g_last_line_error = 0;
+    g_lost_count = 0;
+    g_start_ticks = 0;
+    g_last_speed = 0;
+    g_last_turn100 = 100;
+    g_pulse_phase = 0;
+    g_err_filt_q8 = 0;   /* 低通从"正中间"起步，别把上一轮的误差带进新一轮 */
+    g_path_S = 0;
+    Path_Reset();
+    SpeedPID_Reset(&pidA);
+    SpeedPID_Reset(&pidB);
+    TIM3->CNT = 0;
+    g_encA_total = 0;
+    g_encB_total = 0;
+
+    g_odo_counts = 0;
+    g_task_ticks = 0;
+    g_black_now = 0;
+    g_black_hits = 0;
+    g_j_seen = 0;
+    g_j_odo_mm = -1;
+    g_cut_done = 0;
+    g_cut_odo_mm = 0;
+    g_stop_odo_mm = 0;
+    g_task_led_hold = 0;
+    g_task_stop_req = 0;
+    g_task_active = 1;
+    g_task_phase = TASK_FOLLOW;
+
+    Tim1_IT_Restore(was);
+
+    LOG("TASK START base=%d\r\n", g_base);
+}
+
+/* Ask for a stop and put the bridge into short-brake IMMEDIATELY.
+   M4: doing the brake from the main loop leaves the bridge on the last PWM
+   value until the next main-loop pass, which waits on delay_ms(10) and on
+   the OLED frame (10-30ms total) - at 0.21m/s that is up to 6mm of random
+   travel, i.e. an unrepeatable stop point. TIM_SetCompare and GPIO writes
+   are safe from the 5ms interrupt, so the brake happens here and the
+   main loop only does the blocking part (120ms delay, Hold, light prompt)
+   in Task_Park(). */
+static void Task_RequestStop(TaskPhase why)
+{
+    g_task_phase = why;
+    g_task_active = 0;
+    g_running = 0;
+    g_base = 0;
+    g_lost_count = 0;
+    g_task_stop_req = 1;
+
+    Motor_Brake(MOTOR_A);
+    Motor_Brake(MOTOR_B);
+
+    LOG("TASK STOP req phase=%d odo=%dm j=%d\r\n", why, (int)Task_OdoMm(), g_j_seen);
+}
+
+/* 5ms tick, called from TIM1 after the odometer update. Decides the phase
+   changes; the only bridge access it makes is the short brake inside
+   Task_RequestStop (M4). */
+static void Task_Tick(void)
+{
+    s32 odo;
+    u8  black;
+
+    if (!g_task_active)
+    {
+        return;
+    }
+
+    odo = Task_OdoMm();
+
+    if (++g_task_ticks >= TASK_TIMEOUT_TICKS)
+    {
+        Task_RequestStop(TASK_TIMEOUT);
+        return;
+    }
+
+    /* The line has been gone longer than the original firmware's own stop
+       threshold (1.2s): it will not come back by itself, so park and prompt
+       now instead of sitting silent until the 45s timeout. Gated on 300mm so
+       the start marker line, which is under the probes at power-on, cannot
+       trip it. */
+    if (g_task_phase == TASK_FOLLOW && odo >= 300 && g_lost_count > LINE_LOST_STOP)
+    {
+        Task_RequestStop(TASK_ABORT);
+        return;
+    }
+
+    if (odo < START_MASK_MM)
+    {
+        /* The S marker line can be under the probes at power-on. Mask by
+           DISTANCE, not by time: the start line is passed after a fixed
+           distance whatever the battery voltage is. */
+        g_black_hits = 0;
+    }
+    else
+    {
+        black = Black_Count(g_line);
+        g_black_now = black;
+
+        if (black >= J_BLACK_MIN)
+        {
+            if (g_black_hits < 200) g_black_hits++;
+        }
+        else
+        {
+            g_black_hits = 0;
+        }
+
+        /* J3 cross-check. Only inside the mileage window, only until it has
+           been seen once, and NEVER a stop trigger: at J3 the car still has
+           E_J_TO_STOP_MM to go. Instead it re-anchors the stop target, which
+           is what cancels a rides-height / wheel-diameter odometer error
+           accumulated over the 4m run. */
+        if (!g_j_seen && g_black_hits >= J_HITS_NEEDED
+            && odo >= E_J_WIN_LO && odo <= E_J_WIN_HI)
+        {
+            g_j_seen = 1;
+            g_j_odo_mm = odo;
+            if (g_task_phase == TASK_STRAIGHT)
+            {
+                Task_SetStopOdo(odo + E_J_TO_STOP_MM - E_BRAKE_LEAD_MM);
+            }
+            LOG("J3 at %dmm\r\n", (int)odo);
+        }
+    }
+
+    if (g_task_phase == TASK_FOLLOW)
+    {
+        if (odo >= E_CUT_MM)
+        {
+            /* Cut point: the nose already points along the E niche axis, so
+               stop correcting and lock both wheels equal. From here the
+               lost-line branch of TIM4/TIM1 must not be allowed to stop the
+               car (it would park it half outside E). */
+            g_cut_done = 1;
+            g_cut_odo_mm = odo;
+            Task_SetStopOdo(odo + E_RUN_MM - E_BRAKE_LEAD_MM);
+            g_task_phase = TASK_STRAIGHT;
+            LOG("CUT at %dmm stop at %dmm\r\n", (int)odo, (int)g_stop_odo_mm);
+        }
+    }
+    else if (g_task_phase == TASK_STRAIGHT)
+    {
+        if (odo >= g_stop_odo_mm)
+        {
+            Task_RequestStop(TASK_DONE);
+        }
+    }
+
+    /* Safety net, deliberately after the arrival test above: if it ran first,
+       one big odometer jump in the last tick (an encoder glitch, or a stop
+       point clamped to E_MAX_MM) would report OVERMILE - a different LED
+       pattern, 1-2mm further on - instead of DONE. It uses >= and only the
+       running phases, so DONE always wins a tie in the same tick; the limit
+       only catches a target that was never reached. */
+    if ((g_task_phase == TASK_FOLLOW || g_task_phase == TASK_STRAIGHT)
+        && odo >= E_MAX_MM)
+    {
+        Task_RequestStop(TASK_OVERMILE);
+    }
+}
+
+/* Park the car for good and give the light prompt. The rules require a
+   sound or light signal; this board has no buzzer, so the PA1 red LED is
+   used: 5 fast blinks then steady ON for "arrived", 3 slow blinks for
+   every fault. Blocking is fine here - the car is being stopped anyway.
+   The short brake was already applied inside the interrupt (M4); this just
+   keeps it on for another 120ms and then hands the bridge to Motor_Hold,
+   which leaves it in the same short-brake state for good. No Motor_Stop()
+   in between: that would open the short for a few microseconds and let the
+   axle turn freely right at the moment we are trying to freeze it. */
+static void Task_Park(void)
+{
+    u8 i;
+
+    g_task_stop_req = 0;
+
+    Motor_Brake(MOTOR_A);
+    Motor_Brake(MOTOR_B);
+    delay_ms(120);
+    Motor_Hold();
+
+    g_task_led_hold = 1;
+
+    if (g_task_phase == TASK_DONE)
+    {
+        for (i = 0; i < 5; i++)
+        {
+            GPIO_SetBits(GPIOA, GPIO_Pin_1);
+            delay_ms(80);
+            GPIO_ResetBits(GPIOA, GPIO_Pin_1);
+            delay_ms(80);
+        }
+        GPIO_SetBits(GPIOA, GPIO_Pin_1);
+    }
+    else
+    {
+        for (i = 0; i < 3; i++)
+        {
+            GPIO_SetBits(GPIOA, GPIO_Pin_1);
+            delay_ms(300);
+            GPIO_ResetBits(GPIOA, GPIO_Pin_1);
+            delay_ms(300);
+        }
+        GPIO_ResetBits(GPIOA, GPIO_Pin_1);
+    }
+
+    LOG("TASK PARKED phase=%d odo=%dmm j=%d\r\n",
+        g_task_phase, (int)Task_OdoMm(), g_j_seen);
 }
 
 static void Heartbeat_Init(void)
@@ -465,6 +984,32 @@ static void Timer4_Init(u16 arr, u16 psc)
     TIM_Cmd(TIM4, ENABLE);
 }
 
+/* 拐点软化（LINE_KNEE_ERR / LINE_KNEE_DIV）：误差超过一个探头槽后增益减半，
+   防止最外侧探头一压线就把方向甩满。正常循迹和下面的丢线外推共用这一个函数，
+   保证"滑行时按记忆跑的还是同一条控制律"，两处不会各调各的。 */
+static int Line_Knee(int e10)
+{
+    if (e10 > LINE_KNEE_ERR)
+    {
+        return LINE_KNEE_ERR + (e10 - LINE_KNEE_ERR) / LINE_KNEE_DIV;
+    }
+    if (e10 < -LINE_KNEE_ERR)
+    {
+        return -LINE_KNEE_ERR + (e10 + LINE_KNEE_ERR) / LINE_KNEE_DIV;
+    }
+    return e10;
+}
+
+/* 进速度环前的目标钳位（LINE_TARGET_MAX）：上限防增量式 PI 顶着限幅积分，
+   下限防负目标让轮子反转。正常循迹算出来的目标永远在 0…base 之间，这层
+   只是给"改标定 / 改 base / 以后接别的上层"兜底，不改变现有手感。 */
+static int Line_ClampTarget(int t)
+{
+    if (t > LINE_TARGET_MAX) return LINE_TARGET_MAX;
+    if (t < 0) return 0;
+    return t;
+}
+
 static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *lost)
 {
     u8 s = raw;
@@ -474,8 +1019,11 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     int count = 0;
     int error;
     int error10;
+    int err_filt10;
     int steer10;
     int trend10;
+    int pred;
+    u8 has_pred;
 
     if (LINE_REVERSE)
     {
@@ -505,27 +1053,58 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
             g_lost_mem = 1;
         }
 
+        /* Where the remembered route should be by now: the last known
+           error plus the drift that route was showing, extended over the
+           distance driven since the line vanished. Clamped, because an
+           extrapolation that far past the last sample is already a guess. */
+        has_pred = 0;
+        pred = 0;
+        if (g_lost_mem && g_lost_count < LINE_MEM_TICKS)
+        {
+            pred = (int)g_mem_e_last +
+                   (int)(((s32)g_mem_slope * (g_path_S - g_mem_S_lost)) >> 8);
+            if (pred > LINE_MEM_MAX_ERR)  pred = LINE_MEM_MAX_ERR;
+            if (pred < -LINE_MEM_MAX_ERR) pred = -LINE_MEM_MAX_ERR;
+            has_pred = 1;
+        }
+
         /* Coast for LINE_HOLD_TICKS, then follow the remembered route
-           back, then give up and stop. */
+           back, then give up and stop.
+
+           改动（2026-12-04）：滑行段不再"冻结方向盘"。原来这 500ms 里保持
+           丢线那一瞬的 turn100，可车头相对黑线的夹角一直在变：弯道里线继续
+           转，冻结的舵角等于直行。0.21m/s 下 500ms 就是 10.5cm 盲走——出弯
+           冲出去、弯里丢线后再也压不回线，两个老问题都出在这 10cm 上。
+           现在滑行段直接把记忆曲线外推出的误差喂进同一个控制律（同一个
+           Line_Knee 拐点 + g_line_kp），速度仍保持最后有效值；只有在记忆
+           还没建立（样本不足 PATH_MIN_DS）或斜率恰好为 0（确实是直线）时，
+           才退回原来"保持最后舵角"的做法——直线时两者本来就等价。
+           LINE_COAST_EXTRAP = 1 时整段退回 6f247d3 的冻结舵角（基线兼容）。 */
         if (g_lost_count < LINE_HOLD_TICKS)
         {
             *speed = g_last_speed;
+#if LINE_COAST_EXTRAP
+            /* 基线兼容（LINE_COAST_EXTRAP = 1）：6f247d3 的做法——保持丢线
+               那一瞬的舵角。直线时两种写法本来就等价（斜率 0 时下面那个
+               分支也是取 g_last_turn100），差别只在弯道丢线后的这 10cm。 */
             *turn100 = g_last_turn100;
+#else
+            if (has_pred && g_mem_slope != 0)
+            {
+                *turn100 = 100 - (g_line_kp * Line_Knee(pred)) / 10;
+            }
+            else
+            {
+                *turn100 = g_last_turn100;
+            }
+#endif
         }
-        else if (g_lost_mem && g_lost_count < LINE_MEM_TICKS)
+        else if (has_pred)
         {
-            /* Where the route should be now: last known error plus the
-               remembered drift over the distance driven since the loss. */
-            int pred = (int)g_mem_e_last +
-                       (int)(((s32)g_mem_slope * (g_path_S - g_mem_S_lost)) >> 8);
-
-            if (pred > LINE_MEM_MAX_ERR)  pred = LINE_MEM_MAX_ERR;
-            if (pred < -LINE_MEM_MAX_ERR) pred = -LINE_MEM_MAX_ERR;
-
+            /* 记忆回切段：速度降到 LINE_MEM_SPEED，舵量改用更保守的
+               LINE_MEM_KP——外推得越远越不可信，增益要收。 */
             *speed = LINE_MEM_SPEED;
             *turn100 = 100 - (LINE_MEM_KP * pred) / 10;
-            if (*turn100 < LINE_TURN_MIN) *turn100 = LINE_TURN_MIN;
-            if (*turn100 > LINE_TURN_MAX) *turn100 = LINE_TURN_MAX;
         }
         else
         {
@@ -534,6 +1113,9 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
             *speed = 0;
             *turn100 = 100;
         }
+
+        if (*turn100 < LINE_TURN_MIN) *turn100 = LINE_TURN_MIN;
+        if (*turn100 > LINE_TURN_MAX) *turn100 = LINE_TURN_MAX;
         return;
     }
 
@@ -542,9 +1124,19 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
        line used to collapse to error 0 ("dead centre"), so the car got no
        correction for half a slot of drift. */
     error10 = (sum * 10) / count;
-    error = error10 / 10;
+
+    /* 一阶低通（见 LINE_ERR_FILT_DIV）：数字探头卡在两档中间时读数会来回跳
+       一个整槽，控制律却只在每 5ms 那一刻取一次瞬时值，于是直线上左右轮目标
+       在 8/8 和 6/9 之间蹦，车就抖。状态用 Q8 存，小于 1/256 的差值也不会被
+       整数除法抹成 0；输出用 /256 而不是 >>8，负数才会向零取整，不会在 -5
+       附近多偏半格。滤波只作用于转向，*speed 仍按 raw error10 算（当前
+       LINE_SPEED_DROP=0，等于不减速）。 */
+    g_err_filt_q8 += (((s32)error10 << 8) - g_err_filt_q8) / LINE_ERR_FILT_DIV;
+    err_filt10 = (int)(g_err_filt_q8 / 256);
+
+    error = err_filt10 / 10;
     *err_out = error;
-    g_line_error10 = error10;   /* route memory stores the fine value */
+    g_line_error10 = err_filt10;   /* route memory stores the fine value */
 
     /* Steering: the mean speed is g_base (LINE_SPEED_DROP = 0), and the
        whole correction is in the wheel differential. Two probe slots of
@@ -554,16 +1146,9 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     if (*speed < 0) *speed = 0;
 
     /* Half gain beyond one probe slot (see LINE_KNEE_ERR): the two outer
-       sensors no longer slam the wheels to a full differential. */
-    steer10 = error10;
-    if (steer10 > LINE_KNEE_ERR)
-    {
-        steer10 = LINE_KNEE_ERR + (steer10 - LINE_KNEE_ERR) / LINE_KNEE_DIV;
-    }
-    else if (steer10 < -LINE_KNEE_ERR)
-    {
-        steer10 = -LINE_KNEE_ERR + (steer10 + LINE_KNEE_ERR) / LINE_KNEE_DIV;
-    }
+       sensors no longer slam the wheels to a full differential. 曲线软化
+       与丢线外推共用 Line_Knee()，两处是同一条控制律。 */
+    steer10 = Line_Knee(err_filt10);
 
     /* Every command also looks at the route of the last 160ms: add the
        drift it implies, so a bend is anticipated instead of chased. */
@@ -657,6 +1242,9 @@ void TIM1_UP_IRQHandler(void)
     int turn100;
     int left_target;
     int right_target;
+    int odoA;
+    int odoB;
+    u8 force_straight = 0;
 
     if (TIM_GetITStatus(TIM1, TIM_IT_Update) != RESET)
     {
@@ -664,6 +1252,15 @@ void TIM1_UP_IRQHandler(void)
 
         g_encA = Encoder_Read_A_SW();
         g_encB = Encoder_Read_TIM3();
+
+        /* H3: the odometer must see the UNSCALED counts. SPD_SCALE_A/B is a
+           wheel-speed balancing knob (the calibration text at the top of the
+           file tells you to move it by a few percent); if the distance took
+           the scaled value, balancing 3% on one wheel would skew the route
+           length by 1.5% = 67mm over 4.5m, which is half of E's fore/aft
+           room. Snapshot the raw pair before the scaling below touches it. */
+        odoA = g_encA;
+        odoB = g_encB;
 
         /* Per-wheel measurement scale (per-mille, 1000 = unchanged).
            Applied to the value the speed loop sees, so if one encoder
@@ -684,18 +1281,42 @@ void TIM1_UP_IRQHandler(void)
             Path_Record();
         }
 
+        /* Task odometer: signed, so a wheel pushed backwards subtracts.
+           Kept separate from g_path_S, which is reset by the route memory
+           and must stay in its own 16-bit-friendly range.
+           M2: accumulate the raw SUM, never (A+B)/2 - the division truncates
+           toward zero and loses ~0.25 count per tick (~29mm over the course)
+           whenever one wheel reads odd and the other even. ODO_MM() divides
+           by 2000 at the end instead. ODO_SIGN is the B4 direction switch. */
+        g_odo_counts += ODO_SIGN * ((s32)odoA + (s32)odoB);
+
+        /* Advance the S->E task: cut point, straight-run end, 45s, the
+           mileage ceiling and the J3 cross-check. */
+        Task_Tick();
+
         speed = g_speed;
         turn100 = g_turn100;
 
-        /* Start straight: for the first 300ms after start, ignore the
-           line and give both wheels the same target. This prevents an
-           immediate turn if the sensor is a little off-centre at the
-           start line. Normal line following resumes after that. */
-        if (g_start_ticks < START_STRAIGHT_TICKS)
+        /* Start / straight-run assist. Until START_MASK_MM the S marker line
+           may be under the probes, and after the cut point the line is
+           deliberately not followed any more: in both cases drive both
+           wheels at the same speed and ignore whatever TIM4 decided.
+           This replaces the old 300ms START_STRAIGHT_TICKS assist, which
+           only hid the start line for a time that changes with the battery. */
+        if (g_task_active)
         {
-            g_start_ticks++;
-            speed = g_base;
-            turn100 = 100;
+            if (g_task_phase == TASK_STRAIGHT)
+            {
+                speed = g_base;
+                turn100 = 100;
+                force_straight = 1;
+            }
+            else if (g_task_phase == TASK_FOLLOW && Task_OdoMm() < START_MASK_MM)
+            {
+                speed = g_base;
+                turn100 = 100;
+                force_straight = 1;
+            }
         }
 
 #if MOTOR_TEST
@@ -705,7 +1326,19 @@ void TIM1_UP_IRQHandler(void)
         g_outA = SpeedPID_Update(&pidA, g_encA);
         g_outB = SpeedPID_Update(&pidB, g_encB);
 #else
-        if (g_base == 0 || g_lost_count > LINE_LOST_STOP)
+        if (force_straight)
+        {
+            /* Locked straight run. The line is gone by design after the cut
+               point, so g_lost_count will climb past LINE_LOST_STOP (1200ms)
+               before the 480mm is covered; the lost-line branch below would
+               then zero the targets and park the car short of E. Give both
+               wheels the same target directly and leave that branch out. */
+            pidA.target = Line_ClampTarget(g_base);
+            pidB.target = Line_ClampTarget(g_base);
+            g_outA = SpeedPID_Update(&pidA, g_encA);
+            g_outB = SpeedPID_Update(&pidB, g_encB);
+        }
+        else if (g_base == 0 || g_lost_count > LINE_LOST_STOP)
         {
             pidA.target = 0;
             pidB.target = 0;
@@ -714,11 +1347,8 @@ void TIM1_UP_IRQHandler(void)
         }
         else
         {
-            left_target  = speed * (200 - turn100) / 100;
-            right_target = speed * turn100 / 100;
-
-            if (left_target < 0)  left_target = 0;
-            if (right_target < 0) right_target = 0;
+            left_target  = Line_ClampTarget(speed * (200 - turn100) / 100);
+            right_target = Line_ClampTarget(speed * turn100 / 100);
 
 #if LEFT_RIGHT_SWAP
             /* Swap the targets only if the physical A/B sides are
@@ -735,46 +1365,31 @@ void TIM1_UP_IRQHandler(void)
         }
 #endif
 
-        Motor_Set(MOTOR_A, g_outA);
-        Motor_Set(MOTOR_B, g_outB);
+        /* From TASK_BRAKE onwards the main loop owns the bridge: Task_Park
+           puts 7199 into the compare registers for the short brake and then
+           hands the pins back to GPIO in Motor_Hold. Writing Motor_Set here
+           would overwrite that compare value with 0 and release the brake. */
+        if (g_task_phase < TASK_BRAKE)
+        {
+            Motor_Set(MOTOR_A, g_outA);
+            Motor_Set(MOTOR_B, g_outB);
+        }
     }
 }
 
 static void ToggleRun(void)
 {
-    if (!g_running)
+    if (g_task_active)
     {
-        g_running = 1;
-        g_base = DEFAULT_BASE;
-        g_last_line_error = 0;
-        g_lost_count = 0;
-        g_start_ticks = 0;
-        g_last_speed = 0;
-        g_last_turn100 = 100;
-        g_pulse_phase = 0;
-        g_path_S = 0;
-        Path_Reset();
-        SpeedPID_Reset(&pidA);
-        SpeedPID_Reset(&pidB);
-        TIM3->CNT = 0;
-        /* Fresh SA/SB totals for the next hand-push calibration. */
-        g_encA_total = 0;
-        g_encB_total = 0;
-        LOG("RUN base=%d\r\n", g_base);
+        /* Key pressed while running: abort. It goes through the same
+           brake/hold/prompt path as an automatic stop, so the car never
+           coasts off the field. */
+        Task_RequestStop(TASK_ABORT);
     }
     else
     {
-        g_running = 0;
-        g_base = 0;
-        g_start_ticks = START_STRAIGHT_TICKS;
-        g_path_S = 0;
-        Path_Reset();
-        SpeedPID_Reset(&pidA);
-        SpeedPID_Reset(&pidB);
-        Motor_Stop();
-        g_encA_total = 0;
-        g_encB_total = 0;
-        LOG("STOP\r\n");
+        /* Key pressed while parked or at power-on: start the S->E run. */
+        Task_Start();
     }
 }
 
@@ -862,6 +1477,63 @@ static void HandleCommand(void)
 }
 #endif
 
+/* ---- OLED task page helpers ------------------------------------------
+   Four fixed 16-character lines: every field is padded with blanks to its
+   full width, so a shorter value can never leave the tail of the previous,
+   longer value on the screen (OLED_ShowString only writes what it is given). */
+static void Disp_Blank(char *b)
+{
+    u8 i;
+
+    for (i = 0; i < 16; i++)
+    {
+        b[i] = ' ';
+    }
+    b[16] = '\0';
+}
+
+static void Disp_Text(char *b, u8 col, const char *s)
+{
+    while (*s != '\0' && col <= 16)
+    {
+        b[col - 1] = *s;
+        s++;
+        col++;
+    }
+}
+
+/* Right-aligned decimal inside a fixed-width field starting at col. */
+static void Disp_Num(char *b, u8 col, s32 v, u8 width)
+{
+    char tmp[12];
+    u8 n = 0;
+    u8 i;
+    u8 neg = 0;
+
+    if (v < 0)
+    {
+        neg = 1;
+        v = -v;
+    }
+
+    do
+    {
+        tmp[n] = (char)('0' + (v % 10));
+        v /= 10;
+        n++;
+    } while (v != 0 && n < 10);
+
+    for (i = 0; i < width; i++)
+    {
+        char c;
+
+        if (i < n)              c = tmp[i];        /* i-th digit from the right */
+        else if (i == n && neg) c = '-';
+        else                    c = ' ';
+        b[col - 1 + (width - 1 - i)] = c;
+    }
+}
+
 int main(void)
 {
     u16 led_div = 0;
@@ -920,6 +1592,14 @@ int main(void)
             ToggleRun();
         }
 
+        /* A task stop (arrived / timeout / over-mileage / abort) is
+           requested from the 5ms interrupt; the blocking brake, hold and
+           light prompt run here. */
+        if (g_task_stop_req)
+        {
+            Task_Park();
+        }
+
 #if USE_SERIAL_CMD
         if (USART_RX_STA & 0x8000)
         {
@@ -947,23 +1627,22 @@ int main(void)
         }
 #endif
 
-        /* OLED debug page, refresh slower than the serial output.
-           Line1: sensor bits, Line2: error/turn, Line3: encoders,
-           Line4: PID output A/B. */
+        /* OLED page, refreshed every 100ms. The task page (default) is four
+           fixed 16-character lines so a value can never leave stale digits
+           behind it. Line 1 phase + run state, line 2 odometer/J3/cut,
+           line 3 probes/black count/error, line 4 raw counts + turn100. */
         if (++oled_div >= 10)
         {
             oled_div = 0;
 
+#if ENC_A_DEBUG
+            /* Temporary page: A/B speeds, raw PB0/PB1, per-channel edges. */
             OLED_ShowString(1, 1, "L:");
             OLED_ShowHexNum(1, 4, g_line, 2);
             OLED_ShowLineBits(g_line);
-            /* Route tangent in Q8: the anticipation value while following
-               the line, the longer memory value once it is lost. */
             OLED_ShowString(1, 12, "S");
             OLED_ShowSignedNum(1, 13, g_lost_mem ? g_mem_slope : g_trend_slope, 4);
 
-#if ENC_A_DEBUG
-            /* Temporary page: A/B speeds, raw PB0/PB1, per-channel edges. */
             OLED_ShowString(2, 1, "A:");
             OLED_ShowSignedNum(2, 3, g_encA, 3);
             OLED_ShowString(2, 8, "B:");
@@ -982,52 +1661,79 @@ int main(void)
             OLED_ShowString(4, 8, "E1:");
             OLED_ShowNum(4, 11, Encoder_Get_A_E1() % 1000, 3);
 #else
-            OLED_ShowString(2, 1, "E:");
-            OLED_ShowSignedNum(2, 4, g_error, 2);
-            OLED_ShowString(2, 8, "T:");
-            OLED_ShowNum(2, 11, (uint32_t)g_turn100, 3);
-
-            OLED_ShowString(3, 1, "A:");
-            OLED_ShowSignedNum(3, 4, g_encA, 3);
-            OLED_ShowString(3, 9, "B:");
-            OLED_ShowSignedNum(3, 12, g_encB, 3);
-
-            /* Line 4: PID output while running; while stopped it shows
-               the cumulative counts, so pushing the car straight by hand
-               tells you whether the two encoders agree (SA vs SB). */
-            if (g_running)
             {
-                OLED_ShowString(4, 1, "OA:");
-                OLED_ShowSignedNum(4, 4, g_outA, 4);
-                OLED_ShowString(4, 10, "B:");
-                OLED_ShowSignedNum(4, 12, g_outB, 4);
-            }
-            else
-            {
-                OLED_ShowString(4, 1, "SA:");
-                OLED_ShowNum(4, 4, g_encA_total % 10000, 4);
-                OLED_ShowString(4, 9, "SB:");
-                OLED_ShowNum(4, 12, g_encB_total % 10000, 4);
+                char l1[17];
+                char l2[17];
+                char l3[17];
+                char l4[17];
+                u8 i;
+
+                Disp_Blank(l1);
+                Disp_Blank(l2);
+                Disp_Blank(l3);
+                Disp_Blank(l4);
+
+                /* T:LINE RUN J0 - phase, run state, J3 seen */
+                Disp_Text(l1, 1, "T:");
+                Disp_Text(l1, 3, Task_PhaseName(g_task_phase));
+                Disp_Text(l1, 9, g_task_active ? "RUN "
+                                 : (g_task_led_hold ? "HOLD" : "IDLE"));
+                Disp_Text(l1, 14, "J");
+                Disp_Num(l1, 15, g_j_seen, 1);
+
+                /* D:4102 S:4459  (current odometer, planned brake point) */
+                Disp_Text(l2, 1, "D:");
+                Disp_Num(l2, 3, Task_OdoMm(), 4);
+                Disp_Text(l2, 7, " S:");
+                Disp_Num(l2, 10, g_stop_odo_mm, 4);
+
+                /* L:11111 N0 E: 0 (bits, black probes, line error) */
+                Disp_Text(l3, 1, "L:");
+                for (i = 0; i < 5; i++)
+                {
+                    l3[2 + i] = (char)('0' + ((g_line >> i) & 1));
+                }
+                Disp_Text(l3, 8, " N");
+                Disp_Num(l3, 10, g_black_now, 1);
+                Disp_Text(l3, 11, " E");
+                Disp_Num(l3, 13, g_error, 2);
+
+                /* A:76341 B:76312 (SA/SB totals: wheel-speed balancing and
+                   the one-metre hand-push calibration both need these). */
+                Disp_Text(l4, 1, "A:");
+                Disp_Num(l4, 3, (s32)(g_encA_total % 100000), 5);
+                Disp_Text(l4, 8, " B:");
+                Disp_Num(l4, 11, (s32)(g_encB_total % 100000), 5);
+
+                OLED_ShowString(1, 1, l1);
+                OLED_ShowString(2, 1, l2);
+                OLED_ShowString(3, 1, l3);
+                OLED_ShowString(4, 1, l4);
             }
 #endif
         }
 
-        if (g_running)
+        /* Heartbeat: fast while running, slow when idle. Task_Park owns PA1
+           while the "arrived" / fault prompt is being shown. */
+        if (!g_task_led_hold)
         {
-            if (++led_div >= 10)
+            if (g_running)
             {
-                led_div = 0;
-                GPIO_WriteBit(GPIOA, GPIO_Pin_1,
-                              (BitAction)(1 - GPIO_ReadOutputDataBit(GPIOA, GPIO_Pin_1)));
+                if (++led_div >= 10)
+                {
+                    led_div = 0;
+                    GPIO_WriteBit(GPIOA, GPIO_Pin_1,
+                                  (BitAction)(1 - GPIO_ReadOutputDataBit(GPIOA, GPIO_Pin_1)));
+                }
             }
-        }
-        else
-        {
-            if (++led_div >= 50)
+            else
             {
-                led_div = 0;
-                GPIO_WriteBit(GPIOA, GPIO_Pin_1,
-                              (BitAction)(1 - GPIO_ReadOutputDataBit(GPIOA, GPIO_Pin_1)));
+                if (++led_div >= 50)
+                {
+                    led_div = 0;
+                    GPIO_WriteBit(GPIOA, GPIO_Pin_1,
+                                  (BitAction)(1 - GPIO_ReadOutputDataBit(GPIOA, GPIO_Pin_1)));
+                }
             }
         }
 

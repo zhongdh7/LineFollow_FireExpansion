@@ -20,8 +20,11 @@ typedef struct
     int out_max;
 } SpeedPID;
 
-void SpeedPID_Init(SpeedPID *pid, float kp, float ki, int out_max);
-void SpeedPID_Reset(SpeedPID *pid);
-int SpeedPID_Update(SpeedPID *pid, int measured);
+/* The controller lives in the 5ms TIM1 handler and is reset from the main
+   loop, so the instances are volatile (see main.c). The API takes a volatile
+   pointer for that reason; it does not change the arithmetic. */
+void SpeedPID_Init(volatile SpeedPID *pid, float kp, float ki, int out_max);
+void SpeedPID_Reset(volatile SpeedPID *pid);
+int SpeedPID_Update(volatile SpeedPID *pid, int measured);
 
 #endif

@@ -11,7 +11,7 @@ This matches the WHEELTEC speed-loop example. It does not need a
 separate integral term because the PWM output itself accumulates.
 **************************************************************************/
 
-void SpeedPID_Init(SpeedPID *pid, float kp, float ki, int out_max)
+void SpeedPID_Init(volatile SpeedPID *pid, float kp, float ki, int out_max)
 {
     pid->kp = kp;
     pid->ki = ki;
@@ -22,7 +22,7 @@ void SpeedPID_Init(SpeedPID *pid, float kp, float ki, int out_max)
     pid->out_max = out_max;
 }
 
-void SpeedPID_Reset(SpeedPID *pid)
+void SpeedPID_Reset(volatile SpeedPID *pid)
 {
     pid->target = 0;
     pid->measured = 0;
@@ -30,7 +30,7 @@ void SpeedPID_Reset(SpeedPID *pid)
     pid->last_error = 0;
 }
 
-int SpeedPID_Update(SpeedPID *pid, int measured)
+int SpeedPID_Update(volatile SpeedPID *pid, int measured)
 {
     int error;
     float out;
