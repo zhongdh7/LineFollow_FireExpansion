@@ -226,7 +226,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
      LINE_MEM_KP       how hard it turns back onto the remembered route
      LINE_MEM_MAX_ERR  clamp on the predicted error, tenths of a slot */
 #define LINE_MEM_SPEED    SCALE(8)    /* 8 at 100% */
-#define LINE_MEM_KP       SCALE(30)   /* 30 at 100% */
+#define LINE_MEM_KP       SCALE(20)   /* 20 at 100% */
 #define LINE_MEM_MAX_ERR  30
 /* Line-lost coasting. The 5-way TCRT5000 is mounted with gaps between
    the probes, so the line really does sit "between" two sensors for a
@@ -251,8 +251,11 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define LOST_STRAIGHT_ERR   10   /* 且 |丢线前误差| <= 一个槽 */
 #define LOST_STRAIGHT_GO_MS 250  /* 先按记忆直行多久 */
 #define LOST_SWING_MS       300  /* 每个方向摆多久 */
-#define LOST_SWING_TURN     45   /* 摆动的 turn100 偏移：45 => 55/145 */
+#define LOST_SWING_TURN     25   /* 摆动的 turn100 偏移：25 => 75/125 */
 #define LOST_SWING_SPEED    6    /* 摆动时的速度，编码器计数/5ms */
+/* 重见线后舵量归位的时间：丢线期间舵量可能到 172，直接跳回正常值车会
+   猛地一甩；这段时间内从"丢线时的舵量"线性过渡到实时算出的舵量。 */
+#define LINE_RECOVER_MS     300
 #define LINE_REVERSE     0
 #define BUTTON_ACTIVE_LOW 0      /* onboard PB15 is active high */
 
@@ -462,6 +465,11 @@ static float g_speed_ki = DEFAULT_SPEED_KI;
 static volatile int g_last_line_error = 0;  /* written by TIM4, read below */
 static volatile int g_last_speed = 0;      /* last speed with the line seen */
 static volatile int g_last_turn100 = 100;  /* last turn ratio with the line seen */
+/* 回到线上后的舵量平滑归位（LINE_RECOVER_MS）：丢线期间舵量可能被记忆/
+   摆动打到 172，重见线后如果直接跳回正常值，车会猛地一甩。TIM4 判定
+   "重新看见线"时把当时的舵量存进 g_recover_turn 并装载倒计时。 */
+static volatile u16 g_recover_left = 0;
+static volatile int g_recover_turn = 100;
 static u8 g_running = 0;
 
 /* Route memory: while the line is visible the car stores the pair
@@ -727,6 +735,7 @@ static void Task_Start(void)
     g_last_speed = 0;
     g_last_turn100 = 100;
     g_pulse_phase = 0;
+    g_recover_left = 0;  /* 新一轮从实时舵量起步，不带上一轮的归位进度 */
     g_err_filt_q8 = 0;   /* 低通从"正中间"起步，别把上一轮的误差带进新一轮 */
     g_path_S = 0;
     Path_Reset();
@@ -1154,7 +1163,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
             /* 记忆回切段：速度降到 LINE_MEM_SPEED，舵量改用更保守的
                LINE_MEM_KP——外推得越远越不可信，增益要收。 */
             *speed = LINE_MEM_SPEED;
-            *turn100 = 100 - (LINE_MEM_KP * pred) / 10;
+            *turn100 = 100 - (LINE_MEM_KP * Line_Knee(pred)) / 10;
         }
         else
         {
@@ -1248,6 +1257,18 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     {
         g_pulse_phase = 0;
     }
+
+    /* 回到线上后的平滑归位（LINE_RECOVER_MS）：从丢线期间的舵量线性
+       过渡到实时值，避免重见线那一下把方向盘"啪"地掰回来。 */
+    if (g_recover_left > 0)
+    {
+        int span = (int)LINE_TICKS(LINE_RECOVER_MS);
+
+        if (span < 1) span = 1;
+        *turn100 = g_recover_turn +
+                   ((*turn100 - g_recover_turn) * (span - (int)g_recover_left)) / span;
+        g_recover_left--;
+    }
 }
 
 /* 100us tick (10kHz): sample the five probes and run the whole steering
@@ -1283,7 +1304,10 @@ void TIM4_IRQHandler(void)
             {
                 /* Back on the line: the stored route is already behind
                    the car, start a new one, and restart the steering
-                   cycle from its turn phase. */
+                   cycle from its turn phase. Arm the ramp that eases the
+                   steering back from wherever the lost branch left it. */
+                g_recover_turn = g_turn100;
+                g_recover_left = (u16)LINE_TICKS(LINE_RECOVER_MS);
                 Path_Reset();
                 g_pulse_phase = 0;
             }
