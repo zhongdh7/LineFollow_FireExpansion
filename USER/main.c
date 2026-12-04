@@ -89,7 +89,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
        100 = keep SCALE(50) = 40, 80 = 80% of that = 32 (in use),
        20 = one fifth of that = 8.
    Put it back to 100 to get the full scaled steering back. */
-#define TURN_SCALE_PCT   80
+#define TURN_SCALE_PCT   50
 #define TURN_SCALE(v)    (((v) * TURN_SCALE_PCT) / 100)
 
 /* ---- line sampling tick ----------------------------------------------
@@ -113,7 +113,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define LEFT_RIGHT_SWAP  0       /* 0: A gets the left target, B gets the right target */
 #define START_STRAIGHT_TICKS CTRL_TICKS(300)  /* 300ms straight assist after start */
 #define ENC_A_DEBUG      0       /* 1 = temporary encoder A debug page; 0 = normal E/T/OA/OB page */
-#define DEFAULT_BASE     SCALE(10)   /* 10 counts/tick at 100% = straight speed */
+#define DEFAULT_BASE     SCALE(8)   /* 10 counts/tick at 100% = straight speed */
 /* Steering authority.
    The line error is measured in "sensor slots": -2 = line two slots to the
    left of centre, +2 = two slots to the right, and half slots in between.
@@ -151,7 +151,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    0.21m/s 下 6.4ms 只走 1.3mm，远小于探头间距，所以几乎不引入转向迟滞。
    状态存 Q8（error10 << 8），避免整数除法把小于除数的差值抹成 0（死区）。
    LINE_ERR_FILT_DIV = 1 表示直通，即关闭滤波。 */
-#define LINE_ERR_FILT_DIV  64
+#define LINE_ERR_FILT_DIV  32
 
 /* ---- 轮速目标上限（教程里唯一真正值得抄的工程细节） ------------------
    目标单位是"每 5ms 的编码器计数"，速度环用 SPEED_KFF 把它换成 PWM：
@@ -190,8 +190,8 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    nose across the track. Bypassed entirely while an outer probe sees
    the line. Set LINE_PULSE_STRAIGHT_MS to 0 for continuous steering. */
 #define LINE_PULSE_TURN_MS      80
-#define LINE_PULSE_STRAIGHT_MS  40
-#define LINE_SPEED_DROP  0
+#define LINE_PULSE_STRAIGHT_MS  20
+#define LINE_SPEED_DROP  1
 #define DEFAULT_TURN_SCALE 10
 #define LINE_LOST_STOP   LINE_TICKS(1200)  /* 1200ms */
 /* Route memory (remember the path, go back to it after losing the line).
@@ -214,7 +214,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    drift of the recent route, evaluated LINE_TREND_LOOKAHEAD counts
    ahead of the nose: the car starts correcting a bend before the error has
    built up, instead of after. 0 in LINE_TREND_LOOKAHEAD disables it. */
-#define LINE_TREND_LOOKAHEAD  32   /* odometer counts (~20ms of travel) */
+#define LINE_TREND_LOOKAHEAD  0    /* odometer counts (~20ms of travel) */
 #define LINE_TREND_MAX    10       /* clamp, tenths of a probe slot */
 /* Line-lost memory steering:
      LINE_MEM_TICKS    how long it is allowed to run (after the coast)
@@ -237,6 +237,18 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define LINE_HOLD_TICKS  LINE_TICKS(500)   /* 500ms full-speed coast */
 #define LINE_MEM_RUN_MS  600               /* how long the memory steers, ms */
 #define LINE_MEM_TICKS   (LINE_HOLD_TICKS + LINE_TICKS(LINE_MEM_RUN_MS))
+/* 直线丢线的搜索摆动（见 Line_Control 的 g_lost_straight 分支）。
+   直线丢线时按记忆一直直走没有意义——只会一直在"丢线"状态里往前蹭。
+   改成：先直行 LOST_STRAIGHT_GO_MS，再朝一边摆 LOST_SWING_MS，
+   再朝另一边摆 LOST_SWING_MS，两个方向都没压到线就停。
+   LOST_STRAIGHT_TURN / LOST_STRAIGHT_ERR 是"刚才确实在走直线"的判据：
+   舵量接近中位、误差不超过一个槽。弯道丢线不走这里，仍沿用记忆回切。 */
+#define LOST_STRAIGHT_TURN  10   /* |turn100-100| <= 10 => 直线 */
+#define LOST_STRAIGHT_ERR   10   /* 且 |丢线前误差| <= 一个槽 */
+#define LOST_STRAIGHT_GO_MS 250  /* 先按记忆直行多久 */
+#define LOST_SWING_MS       300  /* 每个方向摆多久 */
+#define LOST_SWING_TURN     45   /* 摆动的 turn100 偏移：45 => 55/145 */
+#define LOST_SWING_SPEED    6    /* 摆动时的速度，编码器计数/5ms */
 #define LINE_REVERSE     0
 #define BUTTON_ACTIVE_LOW 0      /* onboard PB15 is active high */
 
@@ -470,6 +482,8 @@ static volatile s16  g_mem_slope = 0;         /* error10 per count, Q8, long win
 static volatile s16  g_trend_slope = 0;       /* error10 per count, Q8, short window */
 static volatile s32  g_mem_S_lost = 0;        /* odometer when the line was lost */
 static volatile u8 g_lost_mem = 0;   /* 1 = steering from the memory */
+static volatile u8 g_lost_straight = 0;  /* 1 = 这次是直线丢线，走搜索摆 */
+static volatile s8 g_lost_dir = 1;       /* 先往哪边摆：+1 = 左，-1 = 右 */
 static volatile u16 g_pulse_phase = 0;  /* chopped-steering phase counter */
 /* 误差低通状态，Q8 定点：值 = 滤波后的 error10 × 256。见 LINE_ERR_FILT_DIV。
    TIM4 里每拍更新（10kHz），Task_Start（主循环）清零，所以是 volatile；
@@ -1051,6 +1065,12 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
         {
             Path_Latch();
             g_lost_mem = 1;
+
+            /* 这次是直线丢线还是弯道丢线：舵量在中间、误差不超过一个槽，
+               说明刚才在走直线。直线丢线走"直行 + 左右各摆一次"。 */
+            g_lost_straight = (u8)((abs(g_last_turn100 - 100) <= LOST_STRAIGHT_TURN) &&
+                                   (abs(g_mem_e_last) <= LOST_STRAIGHT_ERR));
+            g_lost_dir = (s8)((g_mem_e_last > 0) ? -1 : 1);
         }
 
         /* Where the remembered route should be by now: the last known
@@ -1080,7 +1100,32 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
            还没建立（样本不足 PATH_MIN_DS）或斜率恰好为 0（确实是直线）时，
            才退回原来"保持最后舵角"的做法——直线时两者本来就等价。
            LINE_COAST_EXTRAP = 1 时整段退回 6f247d3 的冻结舵角（基线兼容）。 */
-        if (g_lost_count < LINE_HOLD_TICKS)
+        if (g_lost_straight)
+        {
+            /* 直线丢线：先按记忆直行一段时间，再左右各摆一次找线，
+               两个方向都没压到线就停——不要一直直走着"丢线"下去。 */
+            if (g_lost_count < LINE_TICKS(LOST_STRAIGHT_GO_MS))
+            {
+                *speed = g_last_speed;
+                *turn100 = 100;
+            }
+            else if (g_lost_count < LINE_TICKS(LOST_STRAIGHT_GO_MS + LOST_SWING_MS))
+            {
+                *speed = LOST_SWING_SPEED;
+                *turn100 = 100 + g_lost_dir * LOST_SWING_TURN;
+            }
+            else if (g_lost_count < LINE_TICKS(LOST_STRAIGHT_GO_MS + 2 * LOST_SWING_MS))
+            {
+                *speed = LOST_SWING_SPEED;
+                *turn100 = 100 - g_lost_dir * LOST_SWING_TURN;
+            }
+            else
+            {
+                *speed = 0;
+                *turn100 = 100;
+            }
+        }
+        else if (g_lost_count < LINE_HOLD_TICKS)
         {
             *speed = g_last_speed;
 #if LINE_COAST_EXTRAP
@@ -1158,6 +1203,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     steer10 += trend10;
 
     *turn100 = 100 - (g_line_kp * steer10) / 10;
+
     if (*turn100 < LINE_TURN_MIN) *turn100 = LINE_TURN_MIN;
     if (*turn100 > LINE_TURN_MAX) *turn100 = LINE_TURN_MAX;
 
@@ -1169,10 +1215,13 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     g_last_speed = *speed;
     g_last_turn100 = *turn100;
 
-    /* Chopped steering: turn a while, run straight a while. An outer
-       probe seeing the line means the car is already at the edge and
-       needs continuous authority, so the chop is bypassed there. */
-    if ((black & 0x11) == 0 && LINE_PULSE_STRAIGHT_MS > 0)
+    /* Chopped steering: turn a while, run straight a while. The outer
+       probes used to bypass the chop (continuous full authority) because
+       the car is already at the edge; on the track that read as a sudden
+       yank the moment an outer probe touched the line. Now every lane
+       goes through the same chop, so the edge keeps the same 7/4 peak but
+       averages 2/3 of it. */
+    if (LINE_PULSE_STRAIGHT_MS > 0)
     {
         g_pulse_phase++;
         if (g_pulse_phase >= LINE_TICKS(LINE_PULSE_TURN_MS + LINE_PULSE_STRAIGHT_MS))
