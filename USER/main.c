@@ -151,7 +151,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    0.21m/s 下 6.4ms 只走 1.3mm，远小于探头间距，所以几乎不引入转向迟滞。
    状态存 Q8（error10 << 8），避免整数除法把小于除数的差值抹成 0（死区）。
    LINE_ERR_FILT_DIV = 1 表示直通，即关闭滤波。 */
-#define LINE_ERR_FILT_DIV  64
+#define LINE_ERR_FILT_DIV  1     /* 1 = 直通（6f247d3）；64 = 开低通 */
 
 /* ---- 轮速目标上限（教程里唯一真正值得抄的工程细节） ------------------
    目标单位是"每 5ms 的编码器计数"，速度环用 SPEED_KFF 把它换成 PWM：
@@ -160,7 +160,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    增量式 PI 会顶着限幅继续积分（windup），等目标回落时就会过冲一下。
    19 计数/拍 = 3800 计数/s ≈ 0.50m/s，是标称值的两倍，正常循迹永远碰不到；
    这一步是防"改参数/改标定把 base 调大"时的失控。下限 0 在同一处钳。 */
-#define LINE_TARGET_MAX  (PWM_MAX / 360)   /* 19 counts/tick，360 = SPEED_KFF */
+#define LINE_TARGET_MAX  200   /* 200 = 等效关闭（6f247d3）；19 = 开钳位 */
 
 /* ---- 基线兼容开关（2026-12-04，t32） ----------------------------------
    用户反馈"改完的循迹手感不如开启 Agent_teams 之前那个存档"。t31 拿
@@ -180,7 +180,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    现在由任务机的 200mm 里程屏蔽接管（main.c 里 TASK_FOLLOW && odo<200），
    要把 300ms 塞回来必须动 E 状态机，不在本次范围内。
    改完必须重新编译（Keil -r 全量），Program Size 会跟着变。 */
-#define LINE_COAST_EXTRAP  0   /* 0 = 记忆外推（当前）, 1 = 冻结舵角（6f247d3） */
+#define LINE_COAST_EXTRAP  1   /* 0 = 记忆外推, 1 = 冻结舵角（6f247d3） */
 
 /* Chopped steering: instead of holding the computed turn forever, the
    car turns for LINE_PULSE_TURN_MS and then runs straight for
