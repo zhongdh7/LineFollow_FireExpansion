@@ -208,6 +208,13 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    straight-line weave (corr 12-24, i.e. half a probe slot) also pumps the
    speed up and down, which is a second oscillator feeding the weave. */
 #define LINE_CORNER_MIN   20
+/* 弯道降速的平滑与滞回（见 Line_Control）：瞬时舵量在直线上是"交替大"、
+   在弯道里是"持续大"。用 τ≈16ms 的低通 + 30/18 滞回把两者分开，直线完全
+   不降速，弯道照降。FILT_DIV 按 100us 的采样周期算：160 × 100us ≈ 16ms。
+   关闭这套（退回瞬时降速）把 LINE_CORNER_ON 设 0 即可。 */
+#define LINE_CORNER_FILT_DIV 160
+#define LINE_CORNER_ON    30
+#define LINE_CORNER_OFF   18
 /* 用户 2026-12-04 的思路：中间三路（bit1/bit2/bit3）同时压线，说明车基本
    骑在线上，这时不叠加记忆斜率/趋势前馈，直接把舵量归零走直线试一下。
    1 = 启用，0 = 退回原来的纯比例控制。 */
@@ -528,6 +535,11 @@ static int g_tgt_acc_b = 0;
    单字 32 位对齐写是原子的，主循环的清零不需要额外屏蔽。 */
 static volatile s32 g_err_filt_q8 = 0;
 
+/* 弯道降速用的平滑舵量（Q4）与滞回状态。见 LINE_CORNER_FILT_DIV。
+   TIM4 每拍更新，Task_Start 清零。 */
+static volatile s32 g_corr_filt_q4 = 0;
+static volatile u8  g_corner_on = 0;
+
 /* Task layer state. */
 static volatile TaskPhase g_task_phase = TASK_IDLE;
 static volatile u8  g_task_active = 0;   /* 1 while FOLLOW/STRAIGHT         */
@@ -763,6 +775,8 @@ static void Task_Start(void)
     g_pulse_phase = 0;
     g_turn_applied = 100;
     g_recover_left = 0;  /* 新一轮从实时舵量起步，不带上一轮的归位进度 */
+    g_corr_filt_q4 = 0;  /* 弯道降速的平滑量也从头开始，别带着上一轮的值 */
+    g_corner_on = 0;
     g_err_filt_q8 = 0;   /* 低通从"正中间"起步，别把上一轮的误差带进新一轮 */
     g_path_S = 0;
     Path_Reset();
@@ -1064,6 +1078,37 @@ static int Line_ClampTarget(int t)
     return t;
 }
 
+/* ---- 软量化：把开关量探头变成“黑覆盖率” --------------------------------
+   五路探头是比较器输出，只有 0/1，线压在两个探头中间时误差只能取整槽
+   （10 个单位），那一段就是“没信息”。这里每 100us 采一次，用一阶 IIR
+   统计每路的黑占比 c_i（0..256）：线正好压在探头边缘时比较器会随光照
+   和噪声来回翻，占比就给出 0~100% 的连续覆盖度，误差于是能取到两槽之间
+   的中间值（例如左右各压 50% 时得到 5 而不是 0 或 10）。
+   干净的 0/1 输入只在边缘处才有增益，这正是要补的那一段。
+   QTR_SOFT = 0 可退回原来的“命中数取整”。 */
+#define QTR_SOFT          1
+#define QTR_SOFT_SHIFT    3     /* IIR 时间常数 = 2^3 拍 = 0.8ms @10kHz */
+
+static volatile s16 g_qtr_c[5];
+
+static void Qtr_Soft_Update(u8 black)
+{
+    int i;
+    s16 c;
+
+    for (i = 0; i < 5; i++)
+    {
+        c = g_qtr_c[i];
+        c -= (s16)(c >> QTR_SOFT_SHIFT);          /* 衰减 */
+        if (black & (1 << i))
+        {
+            c += (s16)(256 >> QTR_SOFT_SHIFT);    /* 见黑就加分 */
+        }
+        if (c > 256) c = 256;
+        g_qtr_c[i] = c;
+    }
+}
+
 static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *lost)
 {
     u8 s = raw;
@@ -1077,6 +1122,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     int steer10;
     int trend10;
     int corr;
+    int corr_smooth;
     int pred;
     u8 has_pred;
 
@@ -1209,7 +1255,32 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     /* Keep one decimal of resolution. Two adjacent sensors straddling the
        line used to collapse to error 0 ("dead centre"), so the car got no
        correction for half a slot of drift. */
-    error10 = (sum * 10) / count;
+    if (QTR_SOFT)
+    {
+        /* 覆盖率加权质心：e10 = 10 * Σ(i-2)*c_i / Σc_i。
+           两位各压一半时得到中间值，而不是整槽跳变。 */
+        s32 num = 0;
+        s32 den = 0;
+
+        for (i = 0; i < 5; i++)
+        {
+            num += (s32)(i - 2) * g_qtr_c[i];
+            den += g_qtr_c[i];
+        }
+        if (den > 0)
+        {
+            if (num >= 0) error10 = (int)((num * 10 + den / 2) / den);
+            else          error10 = (int)((num * 10 - den / 2) / den);
+        }
+        else
+        {
+            error10 = (sum * 10) / count;   /* 窗口里没有黑：退回整槽 */
+        }
+    }
+    else
+    {
+        error10 = (sum * 10) / count;
+    }
 
     /* 一阶低通（见 LINE_ERR_FILT_DIV）：数字探头卡在两档中间时读数会来回跳
        一个整槽，控制律却只在每 5ms 那一刻取一次瞬时值，于是直线上左右轮目标
@@ -1270,7 +1341,25 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     {
         corr = 0;   /* half a probe slot or less: keep the speed constant */
     }
-    *speed = g_base - (g_base * corr * LINE_CORNER_DROP + 5000) / 10000;
+
+    /* 平滑 + 滞回：直线上舵量是"交替大"（摆动），弯道里是"持续大"。
+       拿瞬时值降速会把直线的小摆动变成速度脉动，反过来又激励摆动。 */
+    g_corr_filt_q4 += (((s32)corr << 4) - g_corr_filt_q4) / LINE_CORNER_FILT_DIV;
+    corr_smooth = (int)(g_corr_filt_q4 >> 4);
+    if (!g_corner_on && corr_smooth >= LINE_CORNER_ON)
+    {
+        g_corner_on = 1;
+    }
+    else if (g_corner_on && corr_smooth <= LINE_CORNER_OFF)
+    {
+        g_corner_on = 0;
+    }
+    if (!g_corner_on)
+    {
+        corr_smooth = 0;   /* 直线：完全不降速 */
+    }
+
+    *speed = g_base - (g_base * corr_smooth * LINE_CORNER_DROP + 5000) / 10000;
     if (*speed < 1)
     {
         *speed = 1;   /* never less than one count, otherwise the turn dies */
@@ -1335,6 +1424,13 @@ void TIM4_IRQHandler(void)
         TIM_ClearITPendingBit(TIM4, TIM_IT_Update);
 
         g_line = Sensor_Read();
+        {
+            /* 软量化要在控制律之前更新：这一拍的黑覆盖率也参与本次误差计算 */
+            u8 rb = g_line;
+
+            if (LINE_REVERSE) rb = Reverse5(rb);
+            Qtr_Soft_Update((u8)((~rb) & 0x1F));
+        }
         Line_Control(g_line, &speed, &turn100, &error, &lost);
 
         g_lost = lost;
@@ -1855,7 +1951,10 @@ int main(void)
                 Disp_Text(l3, 8, " N");
                 Disp_Num(l3, 10, g_black_now, 1);
                 Disp_Text(l3, 11, " E");
-                Disp_Num(l3, 13, g_error, 2);
+                /* 显示 g_line_error10（0.1 个探头的细分误差）：软量化生效时
+                   这里会出现 5 / -5 这种介于两槽之间的值，整槽取整时只有
+                   0、±10、±20。 */
+                Disp_Num(l3, 13, g_line_error10, 3);
 
                 /* A:76341 B:76312 (SA/SB totals: wheel-speed balancing and
                    the one-metre hand-push calibration both need these). */
