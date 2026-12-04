@@ -62,7 +62,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
        DEFAULT_BASE 20 -> 10,  SPEED_KFF 180 -> 360
        SPEED_KP 12 -> 24 (the error step is halved, so the gain doubles)
        SPEED_KI 5 stays (half the error, twice as often = same integral)
-       LINE_SPEED_DROP 2 -> 1 -> 0 (it is in counts)
+       LINE_CORNER_DROP is a percentage, so it does not move
    Time constants are written in ms and converted with CTRL_TICKS(), so
    they keep their real meaning if the period changes again.
    The speed and steering amounts are also wrapped in SCALE(), so
@@ -125,10 +125,10 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    What is actually used is TURN_SCALE(SCALE(50)): 50 * 80% * 80% = 32, so
    a full two-slot error asks for turn100 = 36 / 164, i.e. the outer wheel
    runs about 4.5x the inner one instead of a full pivot.
-   LINE_SPEED_DROP is how much of the mean speed is given up per slot of
-   error. It is 0: turning needs wheel speed DIFFERENCE, not less speed,
-   and slowing down first made the car run wide in every bend. Set it to
-   1-2 only if the car is too fast for the track. */
+   LINE_CORNER_DROP is the share of the mean speed given up at full lock
+   (turn100 at 0 / 200): it now follows the steering command, not the raw
+   error, so a saturated knee does not over-brake the outer lanes. 100 = the
+   forward part reaches zero at full lock, 0 = turning never slows down. */
 #define DEFAULT_LINE_KP  TURN_SCALE(SCALE(50))  /* 50 nominal -> 40 -> 32 */
 #define LINE_TURN_MIN    0       /* clamp on turn100 (right-wheel share) */
 #define LINE_TURN_MAX    200
@@ -191,7 +191,11 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    the line. Set LINE_PULSE_STRAIGHT_MS to 0 for continuous steering. */
 #define LINE_PULSE_TURN_MS      80
 #define LINE_PULSE_STRAIGHT_MS  20
-#define LINE_SPEED_DROP  1
+/* 转弯时前进分量的削减：按实际舵量 |turn100-100|（0…100）成比例，
+   100 表示满舵时前进分量降到 0，半个舵量时只降一半。它跟的是"转向
+   有多大"，不是误差有多大——拐点软化之后舵量会饱和，按误差扣速度会
+   把最外圈扣得比实际转向更狠。0 = 转弯不减速。 */
+#define LINE_CORNER_DROP  100
 #define DEFAULT_TURN_SCALE 10
 #define LINE_LOST_STOP   LINE_TICKS(1200)  /* 1200ms */
 /* Route memory (remember the path, go back to it after losing the line).
@@ -1036,6 +1040,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     int err_filt10;
     int steer10;
     int trend10;
+    int corr;
     int pred;
     u8 has_pred;
 
@@ -1175,7 +1180,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
        在 8/8 和 6/9 之间蹦，车就抖。状态用 Q8 存，小于 1/256 的差值也不会被
        整数除法抹成 0；输出用 /256 而不是 >>8，负数才会向零取整，不会在 -5
        附近多偏半格。滤波只作用于转向，*speed 仍按 raw error10 算（当前
-       LINE_SPEED_DROP=0，等于不减速）。 */
+       LINE_CORNER_DROP=0，等于不减速）。 */
     g_err_filt_q8 += (((s32)error10 << 8) - g_err_filt_q8) / LINE_ERR_FILT_DIV;
     err_filt10 = (int)(g_err_filt_q8 / 256);
 
@@ -1183,12 +1188,10 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     *err_out = error;
     g_line_error10 = err_filt10;   /* route memory stores the fine value */
 
-    /* Steering: the mean speed is g_base (LINE_SPEED_DROP = 0), and the
-       whole correction is in the wheel differential. Two probe slots of
-       error swing turn100 from 0 to 200, i.e. the inner wheel stops and
-       the outer one runs at twice the mean. */
-    *speed = g_base - (LINE_SPEED_DROP * abs(error10)) / 10;
-    if (*speed < 0) *speed = 0;
+    /* Steering lives entirely in the wheel differential: two probe slots of
+       error swing turn100 from 0 to 200, i.e. the inner wheel stops and the
+       outer one runs at twice the mean. The forward part is throttled once
+       the turn command is known (see LINE_CORNER_DROP below). */
 
     /* Half gain beyond one probe slot (see LINE_KNEE_ERR): the two outer
        sensors no longer slam the wheels to a full differential. 曲线软化
@@ -1207,6 +1210,14 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     if (*turn100 < LINE_TURN_MIN) *turn100 = LINE_TURN_MIN;
     if (*turn100 > LINE_TURN_MAX) *turn100 = LINE_TURN_MAX;
 
+    /* 转弯越大、前进分量越小：按实际舵量 |turn100-100| 成比例削减。
+       LINE_CORNER_DROP 是"满舵(corr=100)时前进分量再降百分之多少"，
+       100 表示满舵时前进分量归零。用舵量而不是原始误差，是因为拐点
+       软化之后舵量会饱和——误差从 15 涨到 20，转向不再变大，按误差
+       扣速度会把最外圈扣得比实际转向更狠。+5000 是四舍五入到整数
+       计数，否则 base=6 时连一个计数都扣不掉。 */
+    corr = abs(*turn100 - 100);
+    *speed = g_base - (g_base * corr * LINE_CORNER_DROP + 5000) / 10000;
     if (*speed < 0) *speed = 0;
 
     /* Remember the last valid target for the line-lost coast window: the
