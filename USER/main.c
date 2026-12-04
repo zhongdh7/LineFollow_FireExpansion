@@ -89,7 +89,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
        100 = keep SCALE(50) = 40, 80 = 80% of that = 32 (in use),
        20 = one fifth of that = 8.
    Put it back to 100 to get the full scaled steering back. */
-#define TURN_SCALE_PCT   50
+#define TURN_SCALE_PCT   70
 #define TURN_SCALE(v)    (((v) * TURN_SCALE_PCT) / 100)
 
 /* ---- line sampling tick ----------------------------------------------
@@ -109,7 +109,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define LINE_TIM_PSC     719                          /* 72MHz / 720 = 100kHz */
 
 #define DEFAULT_SPEED_KP 24.0f
-#define DEFAULT_SPEED_KI 5.0f
+#define DEFAULT_SPEED_KI 10.0f
 #define LEFT_RIGHT_SWAP  0       /* 0: A gets the left target, B gets the right target */
 #define START_STRAIGHT_TICKS CTRL_TICKS(300)  /* 300ms straight assist after start */
 #define ENC_A_DEBUG      0       /* 1 = temporary encoder A debug page; 0 = normal E/T/OA/OB page */
@@ -191,42 +191,59 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    the line. Set LINE_PULSE_STRAIGHT_MS to 0 for continuous steering. */
 #define LINE_PULSE_TURN_MS      80
 #define LINE_PULSE_STRAIGHT_MS  20
+/* Chop only when the correction is big. Near the centre a 20ms hole in
+   the correction is just a periodic kick that feeds the straight-line
+   weave; there the steering is applied continuously. */
+#define LINE_CHOP_MIN           30
+/* Slew limit on the applied turn100, units per 5ms control tick. One
+   probe slot moves the command by 2*kp = 48 units; spending that in one
+   tick is what turns a bend exit into a left-right weave. */
+#define LINE_TURN_SLEW          10
 /* 转弯时前进分量的削减：按实际舵量 |turn100-100|（0…100）成比例，
    100 表示满舵时前进分量降到 0，半个舵量时只降一半。它跟的是"转向
    有多大"，不是误差有多大——拐点软化之后舵量会饱和，按误差扣速度会
    把最外圈扣得比实际转向更狠。0 = 转弯不减速。 */
-#define LINE_CORNER_DROP  100
+#define LINE_CORNER_DROP  120
+/* Corrections smaller than this do not slow the car down. Without it a
+   straight-line weave (corr 12-24, i.e. half a probe slot) also pumps the
+   speed up and down, which is a second oscillator feeding the weave. */
+#define LINE_CORNER_MIN   20
+/* 用户 2026-12-04 的思路：中间三路（bit1/bit2/bit3）同时压线，说明车基本
+   骑在线上，这时不叠加记忆斜率/趋势前馈，直接把舵量归零走直线试一下。
+   1 = 启用，0 = 退回原来的纯比例控制。 */
+#define LINE_MID3_STRAIGHT 1
 #define DEFAULT_TURN_SCALE 10
-#define LINE_LOST_STOP   LINE_TICKS(1200)  /* 1200ms */
+#define LINE_LOST_STOP   LINE_TICKS(1600)  /* 1600ms */
 /* Route memory (remember the path, go back to it after losing the line).
-   While the line is visible the car keeps the last 480ms of (distance,
+   While the line is visible the car keeps the last 640ms of (distance,
    sideways error). When the line disappears the stored trend says where
    the route went, and the lost branch steers along that memory instead
    of just coasting straight. See Path_* below.
-      PATH_LEN      samples kept (96 * 5ms = 480ms of route, ~7cm at the
+      PATH_LEN      samples kept (128 * 5ms = 640ms of route, ~13cm at the
                     current speed - long enough to hold a whole bend)
       PATH_MIN_DS   minimum odometer span for a usable slope (counts) */
-#define PATH_LEN          96
+#define PATH_LEN          128
 #define PATH_MIN_DS       6
 /* The return-to-route slope is measured across the whole memory, so the
    chord is long and its direction is the bend's, not one sample's noise.
    The anticipation slope uses only the recent tail: a long window would
    average away a tight corner and steer late. */
-#define PATH_SLOPE_PTS    PATH_LEN   /* 480ms: used when the line is lost */
-#define PATH_TREND_PTS    48         /* 240ms: used while following it */
+#define PATH_SLOPE_PTS    PATH_LEN   /* 640ms: used when the line is lost */
+#define PATH_TREND_PTS    48         /* 240ms: long window, smooth slope */
 /* Anticipation from the remembered route. Every steering command adds the
    drift of the recent route, evaluated LINE_TREND_LOOKAHEAD counts
    ahead of the nose: the car starts correcting a bend before the error has
    built up, instead of after. 0 in LINE_TREND_LOOKAHEAD disables it. */
-#define LINE_TREND_LOOKAHEAD  0    /* odometer counts (~20ms of travel) */
-#define LINE_TREND_MAX    10       /* clamp, tenths of a probe slot */
+#define LINE_TREND_LOOKAHEAD  64   /* odometer counts (~11mm of travel) */
+#define LINE_TREND_MAX    6        /* clamp, tenths of a probe slot */
+#define LINE_TREND_GATE   10       /* only near the centre: no D at full lock */
 /* Line-lost memory steering:
      LINE_MEM_TICKS    how long it is allowed to run (after the coast)
      LINE_MEM_SPEED    mean speed while following the memory, counts/tick
      LINE_MEM_KP       how hard it turns back onto the remembered route
      LINE_MEM_MAX_ERR  clamp on the predicted error, tenths of a slot */
 #define LINE_MEM_SPEED    SCALE(8)    /* 8 at 100% */
-#define LINE_MEM_KP       SCALE(20)   /* 20 at 100% */
+#define LINE_MEM_KP       SCALE(12)   /* 12 at 100% */
 #define LINE_MEM_MAX_ERR  30
 /* Line-lost coasting. The 5-way TCRT5000 is mounted with gaps between
    the probes, so the line really does sit "between" two sensors for a
@@ -239,7 +256,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    Raise LINE_HOLD_TICKS for a faster/heavier car, lower it if the car
    over-runs tight turns. */
 #define LINE_HOLD_TICKS  LINE_TICKS(500)   /* 500ms full-speed coast */
-#define LINE_MEM_RUN_MS  600               /* how long the memory steers, ms */
+#define LINE_MEM_RUN_MS  800               /* how long the memory steers, ms */
 #define LINE_MEM_TICKS   (LINE_HOLD_TICKS + LINE_TICKS(LINE_MEM_RUN_MS))
 /* 直线丢线的搜索摆动（见 Line_Control 的 g_lost_straight 分支）。
    直线丢线时按记忆一直直走没有意义——只会一直在"丢线"状态里往前蹭。
@@ -251,11 +268,11 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define LOST_STRAIGHT_ERR   10   /* 且 |丢线前误差| <= 一个槽 */
 #define LOST_STRAIGHT_GO_MS 250  /* 先按记忆直行多久 */
 #define LOST_SWING_MS       300  /* 每个方向摆多久 */
-#define LOST_SWING_TURN     25   /* 摆动的 turn100 偏移：25 => 75/125 */
+#define LOST_SWING_TURN     18   /* 摆动的 turn100 偏移：18 => 82/118 */
 #define LOST_SWING_SPEED    6    /* 摆动时的速度，编码器计数/5ms */
 /* 重见线后舵量归位的时间：丢线期间舵量可能到 172，直接跳回正常值车会
    猛地一甩；这段时间内从"丢线时的舵量"线性过渡到实时算出的舵量。 */
-#define LINE_RECOVER_MS     300
+#define LINE_RECOVER_MS     500
 #define LINE_REVERSE     0
 #define BUTTON_ACTIVE_LOW 0      /* onboard PB15 is active high */
 
@@ -345,7 +362,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 /* (65mm wheel, 13-line encoder x4 = 1560 counts/rev through the 30:1 box;
    those two numbers only live in this comment so that no dead macro sits in
    the file - the value that gets calibrated is UM_PER_COUNT below.) */
-#define UM_PER_COUNT            131     /* 130.9 rounded; re-derive per car */
+#define UM_PER_COUNT            176     /* measured 2026-12-04: 350mm -> 2047+1932 counts */
 /* B4: if pushing the car forward makes the odometer count DOWN, set this to
    -1 instead of editing any logic. Sign check: push 200mm by hand and watch
    "D:" on OLED line 2 - it must grow. */
@@ -497,6 +514,15 @@ static volatile u8 g_lost_mem = 0;   /* 1 = steering from the memory */
 static volatile u8 g_lost_straight = 0;  /* 1 = 这次是直线丢线，走搜索摆 */
 static volatile s8 g_lost_dir = 1;       /* 先往哪边摆：+1 = 左，-1 = 右 */
 static volatile u16 g_pulse_phase = 0;  /* chopped-steering phase counter */
+static volatile int g_turn_applied = 100; /* slew-limited command actually sent */
+
+/* Sub-count target resolution (Q4 carry, sigma-delta). At base 6 counts/5ms a
+   whole count is 17% of the speed, and speed*ratio/100 truncates: a 76%
+   command lands on 67%. The steering then moves in whole-count steps and the
+   car chatters between them. Carrying the remainder into the next 5ms tick
+   makes the *average* target exact, which is what the PI integrates. */
+static int g_tgt_acc_a = 0;
+static int g_tgt_acc_b = 0;
 /* 误差低通状态，Q8 定点：值 = 滤波后的 error10 × 256。见 LINE_ERR_FILT_DIV。
    TIM4 里每拍更新（10kHz），Task_Start（主循环）清零，所以是 volatile；
    单字 32 位对齐写是原子的，主循环的清零不需要额外屏蔽。 */
@@ -735,6 +761,7 @@ static void Task_Start(void)
     g_last_speed = 0;
     g_last_turn100 = 100;
     g_pulse_phase = 0;
+    g_turn_applied = 100;
     g_recover_left = 0;  /* 新一轮从实时舵量起步，不带上一轮的归位进度 */
     g_err_filt_q8 = 0;   /* 低通从"正中间"起步，别把上一轮的误差带进新一轮 */
     g_path_S = 0;
@@ -1207,17 +1234,30 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
        与丢线外推共用 Line_Knee()，两处是同一条控制律。 */
     steer10 = Line_Knee(err_filt10);
 
-    /* Every command also looks at the route of the last 160ms: add the
-       drift it implies, so a bend is anticipated instead of chased. */
-    trend10 = (int)(((s32)g_trend_slope * LINE_TREND_LOOKAHEAD) >> 8);
-    if (trend10 > LINE_TREND_MAX)  trend10 = LINE_TREND_MAX;
-    if (trend10 < -LINE_TREND_MAX) trend10 = -LINE_TREND_MAX;
-    steer10 += trend10;
+    /* Damping. Only near the centre: at one probe slot or more the P term
+       is already saturating and a lead would just add overshoot. */
+    if (err_filt10 <= LINE_TREND_GATE && err_filt10 >= -LINE_TREND_GATE)
+    {
+        trend10 = (int)(((s32)g_trend_slope * LINE_TREND_LOOKAHEAD) >> 8);
+        if (trend10 > LINE_TREND_MAX)  trend10 = LINE_TREND_MAX;
+        if (trend10 < -LINE_TREND_MAX) trend10 = -LINE_TREND_MAX;
+        steer10 += trend10;
+    }
 
     *turn100 = 100 - (g_line_kp * steer10) / 10;
 
     if (*turn100 < LINE_TURN_MIN) *turn100 = LINE_TURN_MIN;
     if (*turn100 > LINE_TURN_MAX) *turn100 = LINE_TURN_MAX;
+
+    /* 中间三路同时压线 = 车基本骑在线上。这时如果还按记忆斜率/趋势前馈
+       继续拧，反而会把车往弯里带；直接走直线，等线偏到边上再交给正常
+       比例控制。开关见 LINE_MID3_STRAIGHT。 */
+    if (LINE_MID3_STRAIGHT && (black & 0x0E) == 0x0E)
+    {
+        *turn100 = 100;
+        g_recover_left = 0;   /* 不再从丢线时的舵量慢慢放回 */
+        g_pulse_phase = 0;    /* 斩波也从头开始，别停在直行相位之外 */
+    }
 
     /* 转弯越大、前进分量越小：按实际舵量 |turn100-100| 成比例削减。
        LINE_CORNER_DROP 是"满舵(corr=100)时前进分量再降百分之多少"，
@@ -1226,7 +1266,15 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
        扣速度会把最外圈扣得比实际转向更狠。+5000 是四舍五入到整数
        计数，否则 base=6 时连一个计数都扣不掉。 */
     corr = abs(*turn100 - 100);
+    if (corr < LINE_CORNER_MIN)
+    {
+        corr = 0;   /* half a probe slot or less: keep the speed constant */
+    }
     *speed = g_base - (g_base * corr * LINE_CORNER_DROP + 5000) / 10000;
+    if (*speed < 1)
+    {
+        *speed = 1;   /* never less than one count, otherwise the turn dies */
+    }
     if (*speed < 0) *speed = 0;
 
     /* Remember the last valid target for the line-lost coast window: the
@@ -1241,7 +1289,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
        yank the moment an outer probe touched the line. Now every lane
        goes through the same chop, so the edge keeps the same 7/4 peak but
        averages 2/3 of it. */
-    if (LINE_PULSE_STRAIGHT_MS > 0)
+    if (LINE_PULSE_STRAIGHT_MS > 0 && abs(*turn100 - 100) >= LINE_CHOP_MIN)
     {
         g_pulse_phase++;
         if (g_pulse_phase >= LINE_TICKS(LINE_PULSE_TURN_MS + LINE_PULSE_STRAIGHT_MS))
@@ -1387,6 +1435,19 @@ void TIM1_UP_IRQHandler(void)
            wheels at the same speed and ignore whatever TIM4 decided.
            This replaces the old 300ms START_STRAIGHT_TICKS assist, which
            only hid the start line for a time that changes with the battery. */
+        /* Slew limit: same maximum authority, spread over a few ticks
+           instead of one, so the exit of a bend does not slam the
+           differential to full lock. */
+        if (turn100 > g_turn_applied + LINE_TURN_SLEW)
+        {
+            turn100 = g_turn_applied + LINE_TURN_SLEW;
+        }
+        if (turn100 < g_turn_applied - LINE_TURN_SLEW)
+        {
+            turn100 = g_turn_applied - LINE_TURN_SLEW;
+        }
+        g_turn_applied = turn100;
+
         if (g_task_active)
         {
             if (g_task_phase == TASK_STRAIGHT)
@@ -1426,13 +1487,27 @@ void TIM1_UP_IRQHandler(void)
         {
             pidA.target = 0;
             pidB.target = 0;
+            g_tgt_acc_a = 0;
+            g_tgt_acc_b = 0;
             g_outA = SpeedPID_Update(&pidA, g_encA);
             g_outB = SpeedPID_Update(&pidB, g_encB);
         }
         else
         {
-            left_target  = Line_ClampTarget(speed * (200 - turn100) / 100);
-            right_target = Line_ClampTarget(speed * turn100 / 100);
+            int ta;
+            int tb;
+
+            /* Q4 accumulate, then take the integer part and keep the rest. */
+            g_tgt_acc_a += (speed * (200 - turn100) * 16) / 100;
+            g_tgt_acc_b += (speed * turn100 * 16) / 100;
+
+            ta = g_tgt_acc_a / 16;
+            tb = g_tgt_acc_b / 16;
+            g_tgt_acc_a -= ta * 16;
+            g_tgt_acc_b -= tb * 16;
+
+            left_target  = Line_ClampTarget(ta);
+            right_target = Line_ClampTarget(tb);
 
 #if LEFT_RIGHT_SWAP
             /* Swap the targets only if the physical A/B sides are
