@@ -182,6 +182,23 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    改完必须重新编译（Keil -r 全量），Program Size 会跟着变。 */
 #define LINE_COAST_EXTRAP  1   /* 0 = 记忆外推, 1 = 冻结舵角（6f247d3） */
 
+/* ---- 编译期任务开关（2026-12-04，t37） ---------------------------------
+   用户要求"一键回到原工程"：这一行决定编进去的是哪个固件，而不是靠宏微调。
+
+     TASK_E_PARKING = 1（默认）
+         S→E 任务机：TASK_FOLLOW / TASK_STRAIGHT / 45s 超时 / 超程保险 /
+         J3 重锚 / 短接制动 / 200mm 起步屏蔽 / OLED 任务页。就是当前这一套。
+     TASK_E_PARKING = 0
+         纯 6f247d3 循迹：按键只是 run/stop，起步 300ms 定时直行，丢线回到
+         0~500ms 冻结滑行 → 500~1100ms 记忆回切 → 1200ms 停车三段；没有
+         Task_Tick / Task_Start / Task_Park，五路全黑不产生任何停车事件，
+         OLED 回到 L:/E:/A:/SA: 四行。TIM1 里任务相关的分支整段不编译。
+
+   两种模式共用同一份 Line_Control() 和上面三个基线兼容宏，所以 0 档的
+   循迹律与 6f247d3 逐值相同（t32 已验证 31 种图案 + 7 种丢线场景）；E 常量
+   只被 1 档引用，0 档下不进固件。改完必须重新编译（Keil -r 全量）。 */
+#define TASK_E_PARKING  1   /* 1 = 到 E 停车（默认）；0 = 纯 6f247d3 循迹 */
+
 /* Chopped steering: instead of holding the computed turn forever, the
    car turns for LINE_PULSE_TURN_MS and then runs straight for
    LINE_PULSE_STRAIGHT_MS, repeating. Average correction is the duty
@@ -378,6 +395,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define J_HITS_NEEDED      3
 
 /* ---- task state ------------------------------------------------------ */
+#if TASK_E_PARKING
 typedef enum
 {
     TASK_IDLE = 0,   /* not started / already reported                       */
@@ -389,6 +407,7 @@ typedef enum
     TASK_OVERMILE,   /* ran past E_MAX_MM without stopping                   */
     TASK_ABORT       /* stopped by hand from the key                         */
 } TaskPhase;
+#endif  /* TASK_E_PARKING */
 
 
 #if USE_SERIAL
@@ -477,6 +496,7 @@ static volatile u16 g_pulse_phase = 0;  /* chopped-steering phase counter */
 static volatile s32 g_err_filt_q8 = 0;
 
 /* Task layer state. */
+#if TASK_E_PARKING
 static volatile TaskPhase g_task_phase = TASK_IDLE;
 static volatile u8  g_task_active = 0;   /* 1 while FOLLOW/STRAIGHT         */
 static volatile u8  g_task_stop_req = 0; /* 1 = main loop must park + prompt*/
@@ -490,6 +510,7 @@ static volatile u8  g_cut_done = 0;      /* 1 once the straight run started  */
 static volatile s32 g_cut_odo_mm = 0;
 static volatile s32 g_stop_odo_mm = 0;   /* odometer at which to brake       */
 static volatile s32 g_j_odo_mm = -1;     /* odometer when J3 was seen        */
+#endif  /* TASK_E_PARKING */
 
 #if ENC_A_DEBUG
 static void OLED_ShowLineBits(u8 bits)
@@ -638,6 +659,7 @@ static void Path_Latch(void)
 
 /* ======================= task layer helpers ========================== */
 
+#if TASK_E_PARKING
 static const char *Task_PhaseName(TaskPhase p)
 {
     switch (p)
@@ -915,6 +937,7 @@ static void Task_Park(void)
     LOG("TASK PARKED phase=%d odo=%dmm j=%d\r\n",
         g_task_phase, (int)Task_OdoMm(), g_j_seen);
 }
+#endif  /* TASK_E_PARKING */
 
 static void Heartbeat_Init(void)
 {
@@ -1242,9 +1265,11 @@ void TIM1_UP_IRQHandler(void)
     int turn100;
     int left_target;
     int right_target;
+#if TASK_E_PARKING
     int odoA;
     int odoB;
     u8 force_straight = 0;
+#endif
 
     if (TIM_GetITStatus(TIM1, TIM_IT_Update) != RESET)
     {
@@ -1259,8 +1284,10 @@ void TIM1_UP_IRQHandler(void)
            the scaled value, balancing 3% on one wheel would skew the route
            length by 1.5% = 67mm over 4.5m, which is half of E's fore/aft
            room. Snapshot the raw pair before the scaling below touches it. */
+#if TASK_E_PARKING
         odoA = g_encA;
         odoB = g_encB;
+#endif
 
         /* Per-wheel measurement scale (per-mille, 1000 = unchanged).
            Applied to the value the speed loop sees, so if one encoder
@@ -1288,15 +1315,18 @@ void TIM1_UP_IRQHandler(void)
            toward zero and loses ~0.25 count per tick (~29mm over the course)
            whenever one wheel reads odd and the other even. ODO_MM() divides
            by 2000 at the end instead. ODO_SIGN is the B4 direction switch. */
+#if TASK_E_PARKING
         g_odo_counts += ODO_SIGN * ((s32)odoA + (s32)odoB);
 
         /* Advance the S->E task: cut point, straight-run end, 45s, the
            mileage ceiling and the J3 cross-check. */
         Task_Tick();
+#endif
 
         speed = g_speed;
         turn100 = g_turn100;
 
+#if TASK_E_PARKING
         /* Start / straight-run assist. Until START_MASK_MM the S marker line
            may be under the probes, and after the cut point the line is
            deliberately not followed any more: in both cases drive both
@@ -1318,6 +1348,16 @@ void TIM1_UP_IRQHandler(void)
                 force_straight = 1;
             }
         }
+#else
+        /* TASK_E_PARKING = 0：6f247d3 的 300ms 定时直行辅助，一字未改。
+           起步计数由 ToggleRun() 置 0、这里逐拍加 1，1 拍 = 5ms。 */
+        if (g_start_ticks < START_STRAIGHT_TICKS)
+        {
+            g_start_ticks++;
+            speed = g_base;
+            turn100 = 100;
+        }
+#endif
 
 #if MOTOR_TEST
         /* Bench test: ignore the line sensor, drive both wheels forward. */
@@ -1326,6 +1366,7 @@ void TIM1_UP_IRQHandler(void)
         g_outA = SpeedPID_Update(&pidA, g_encA);
         g_outB = SpeedPID_Update(&pidB, g_encB);
 #else
+#if TASK_E_PARKING
         if (force_straight)
         {
             /* Locked straight run. The line is gone by design after the cut
@@ -1338,7 +1379,9 @@ void TIM1_UP_IRQHandler(void)
             g_outA = SpeedPID_Update(&pidA, g_encA);
             g_outB = SpeedPID_Update(&pidB, g_encB);
         }
-        else if (g_base == 0 || g_lost_count > LINE_LOST_STOP)
+        else
+#endif
+        if (g_base == 0 || g_lost_count > LINE_LOST_STOP)
         {
             pidA.target = 0;
             pidB.target = 0;
@@ -1369,16 +1412,22 @@ void TIM1_UP_IRQHandler(void)
            puts 7199 into the compare registers for the short brake and then
            hands the pins back to GPIO in Motor_Hold. Writing Motor_Set here
            would overwrite that compare value with 0 and release the brake. */
+#if TASK_E_PARKING
         if (g_task_phase < TASK_BRAKE)
         {
             Motor_Set(MOTOR_A, g_outA);
             Motor_Set(MOTOR_B, g_outB);
         }
+#else
+        Motor_Set(MOTOR_A, g_outA);
+        Motor_Set(MOTOR_B, g_outB);
+#endif
     }
 }
 
 static void ToggleRun(void)
 {
+#if TASK_E_PARKING
     if (g_task_active)
     {
         /* Key pressed while running: abort. It goes through the same
@@ -1391,6 +1440,43 @@ static void ToggleRun(void)
         /* Key pressed while parked or at power-on: start the S->E run. */
         Task_Start();
     }
+#else
+    /* TASK_E_PARKING = 0：6f247d3 的 run/stop 键，逐句对照那段存档。 */
+    if (!g_running)
+    {
+        g_running = 1;
+        g_base = DEFAULT_BASE;
+        g_last_line_error = 0;
+        g_lost_count = 0;
+        g_start_ticks = 0;
+        g_last_speed = 0;
+        g_last_turn100 = 100;
+        g_pulse_phase = 0;
+        g_path_S = 0;
+        Path_Reset();
+        SpeedPID_Reset(&pidA);
+        SpeedPID_Reset(&pidB);
+        TIM3->CNT = 0;
+        /* Fresh SA/SB totals for the next hand-push calibration. */
+        g_encA_total = 0;
+        g_encB_total = 0;
+        LOG("RUN base=%d\r\n", g_base);
+    }
+    else
+    {
+        g_running = 0;
+        g_base = 0;
+        g_start_ticks = START_STRAIGHT_TICKS;
+        g_path_S = 0;
+        Path_Reset();
+        SpeedPID_Reset(&pidA);
+        SpeedPID_Reset(&pidB);
+        Motor_Stop();
+        g_encA_total = 0;
+        g_encB_total = 0;
+        LOG("STOP\r\n");
+    }
+#endif
 }
 
 static u8 Button_Scan(void)
@@ -1477,6 +1563,7 @@ static void HandleCommand(void)
 }
 #endif
 
+#if TASK_E_PARKING
 /* ---- OLED task page helpers ------------------------------------------
    Four fixed 16-character lines: every field is padded with blanks to its
    full width, so a shorter value can never leave the tail of the previous,
@@ -1533,6 +1620,7 @@ static void Disp_Num(char *b, u8 col, s32 v, u8 width)
         b[col - 1 + (width - 1 - i)] = c;
     }
 }
+#endif  /* TASK_E_PARKING */
 
 int main(void)
 {
@@ -1592,6 +1680,7 @@ int main(void)
             ToggleRun();
         }
 
+#if TASK_E_PARKING
         /* A task stop (arrived / timeout / over-mileage / abort) is
            requested from the 5ms interrupt; the blocking brake, hold and
            light prompt run here. */
@@ -1599,6 +1688,7 @@ int main(void)
         {
             Task_Park();
         }
+#endif
 
 #if USE_SERIAL_CMD
         if (USART_RX_STA & 0x8000)
@@ -1661,6 +1751,7 @@ int main(void)
             OLED_ShowString(4, 8, "E1:");
             OLED_ShowNum(4, 11, Encoder_Get_A_E1() % 1000, 3);
 #else
+#if TASK_E_PARKING
             {
                 char l1[17];
                 char l2[17];
@@ -1710,12 +1801,60 @@ int main(void)
                 OLED_ShowString(3, 1, l3);
                 OLED_ShowString(4, 1, l4);
             }
+#else
+            /* TASK_E_PARKING = 0：6f247d3 的四行调试页。数值全部取自
+               TIM4/TIM1 的原始全局量，不引用任何 Task_* 状态。 */
+            {
+                u8 i;
+
+                /* L:9F 11111 S12 (raw sensor byte, OUT1..OUT5, slope) */
+                OLED_ShowString(1, 1, "L:");
+                OLED_ShowHexNum(1, 4, g_line, 2);
+                for (i = 0; i < 5; i++)
+                {
+                    OLED_ShowChar(1, 7 + i, (char)('0' + ((g_line >> i) & 1)));
+                }
+                OLED_ShowString(1, 12, "S");
+                OLED_ShowSignedNum(1, 13, g_lost_mem ? g_mem_slope : g_trend_slope, 4);
+
+                /* E:-2 T: 96 (line error, commanded turn) */
+                OLED_ShowString(2, 1, "E:");
+                OLED_ShowSignedNum(2, 4, g_error, 2);
+                OLED_ShowString(2, 8, "T:");
+                OLED_ShowNum(2, 11, (uint32_t)g_turn100, 3);
+
+                /* A:  0 B:  0 (encoder counts in the last 5ms) */
+                OLED_ShowString(3, 1, "A:");
+                OLED_ShowSignedNum(3, 4, g_encA, 3);
+                OLED_ShowString(3, 8, "B:");
+                OLED_ShowSignedNum(3, 12, g_encB, 3);
+
+                /* OA/B: current PWM output; SA/SB: totals since run start
+                   (needed for the hand-push calibration). */
+                if (g_running)
+                {
+                    OLED_ShowString(4, 1, "OA:");
+                    OLED_ShowNum(4, 5, (uint32_t)((g_outA < 0) ? -g_outA : g_outA), 4);
+                    OLED_ShowString(4, 10, "B:");
+                    OLED_ShowNum(4, 12, (uint32_t)((g_outB < 0) ? -g_outB : g_outB), 4);
+                }
+                else
+                {
+                    OLED_ShowString(4, 1, "SA:");
+                    OLED_ShowNum(4, 5, (uint32_t)(g_encA_total % 10000), 4);
+                    OLED_ShowString(4, 10, "SB:");
+                    OLED_ShowNum(4, 12, (uint32_t)(g_encB_total % 10000), 4);
+                }
+            }
+#endif  /* TASK_E_PARKING */
 #endif
         }
 
+#if TASK_E_PARKING
         /* Heartbeat: fast while running, slow when idle. Task_Park owns PA1
            while the "arrived" / fault prompt is being shown. */
         if (!g_task_led_hold)
+#endif
         {
             if (g_running)
             {
