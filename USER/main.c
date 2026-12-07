@@ -446,6 +446,23 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 /* Short brake at 0.21m/s still travels ~15-25mm, so trigger the brake this
    much before the target. Tune on the floor with a tape measure. */
 #define E_BRAKE_LEAD_MM    20
+/* E-mouth creep. When the lost-line fallback parks the car just short of the
+   bay (odometer >= E_CREEP_FROM_MM), stand still for E_CREEP_HOLD_MS and then
+   drive both wheels straight for E_CREEP_MM at E_CREEP_SPEED, so the car
+   centre ends up inside the parking band. The band in the read-out document
+   is 125..265mm behind the mouth line (measured to the car centre); 150mm is
+   a first guess, tune it with a tape measure. */
+#define E_CREEP_MM        150
+#define E_CREEP_SPEED       4
+#define E_CREEP_HOLD_MS   150
+#define E_CREEP_FROM_MM  3800
+/* Inside the E approach the bay mouth is the end of the line, so the general
+   2000ms lost-line window is far too late: the car would coast on the memory
+   route and the E_MAX_MM guard would end the run first (that is what happened
+   on 2026-12-07: phase showed EMAX, the creep never started). Park the car
+   after a short loss instead, then creep. */
+#define E_CREEP_LOST_MS   300
+#define E_CREEP_HOLD_TICKS (E_CREEP_HOLD_MS / CTRL_PERIOD_MS)
 /* Failsafe: if the odometer never reports the stop, kill the drive here.
    With the cut at 3850 the E mouth line sits at odometer 4127 (279.6mm past
    the true cut at 3847) and the far wall at 4527. The car front is 125mm
@@ -471,6 +488,7 @@ typedef enum
 {
     TASK_IDLE = 0,   /* not started / already reported                       */
     TASK_FOLLOW,     /* follow the line, odometer below E_CUT_MM             */
+    TASK_CREEP,      /* stopped at the E mouth, creeping into the bay        */
     TASK_STRAIGHT,   /* locked straight run from the cut point               */
     TASK_BRAKE,      /* braking + holding; TIM1 must not touch the bridge    */
     TASK_DONE,       /* parked inside E, prompt given                        */
@@ -602,6 +620,8 @@ static volatile u8  g_cut_done = 0;      /* 1 once the straight run started  */
 static volatile s32 g_cut_odo_mm = 0;
 static volatile s32 g_stop_odo_mm = 0;   /* odometer at which to brake       */
 static volatile s32 g_j_odo_mm = -1;     /* odometer when J3 was seen        */
+static volatile s32 g_creep_stop_odo_mm = 0;
+static volatile u16 g_creep_ticks = 0;
 
 #if ENC_A_DEBUG
 static void OLED_ShowLineBits(u8 bits)
@@ -773,6 +793,7 @@ static const char *Task_PhaseName(TaskPhase p)
     switch (p)
     {
         case TASK_FOLLOW:   return "LINE";
+        case TASK_CREEP:    return "CREEP";
         case TASK_STRAIGHT: return "STRT";
         case TASK_BRAKE:    return "BRAK";
         case TASK_DONE:     return "DONE";
@@ -861,6 +882,8 @@ static void Task_Start(void)
     g_cut_done = 0;
     g_cut_odo_mm = 0;
     g_stop_odo_mm = 0;
+    g_creep_stop_odo_mm = 0;
+    g_creep_ticks = 0;
     g_task_led_hold = 0;
     g_task_stop_req = 0;
     g_task_active = 1;
@@ -894,6 +917,23 @@ static void Task_RequestStop(TaskPhase why)
     LOG("TASK STOP req phase=%d odo=%dm j=%d\r\n", why, (int)Task_OdoMm(), g_j_seen);
 }
 
+/* The car has been stopped just short of the E bay by the lost-line fallback.
+   Hold it still for E_CREEP_HOLD_MS, then drive both wheels straight for
+   E_CREEP_MM so the centre ends up in the parking band. The line is gone on
+   purpose from here, so the lost-line branch must not touch this phase. */
+static void Task_StartCreep(s32 odo)
+{
+    g_task_phase = TASK_CREEP;
+    g_task_active = 1;
+    g_creep_ticks = 0;
+    g_creep_stop_odo_mm = odo + E_CREEP_MM;
+    g_stop_odo_mm = g_creep_stop_odo_mm;   /* so the OLED S: field shows it */
+    g_lost_count = 0;
+    g_base = E_CREEP_SPEED;
+
+    LOG("CREEP from %dmm to %dmm\r\n", (int)odo, (int)g_creep_stop_odo_mm);
+}
+
 /* 5ms tick, called from TIM1 after the odometer update. Decides the phase
    changes; the only bridge access it makes is the short brake inside
    Task_RequestStop (M4). */
@@ -915,6 +955,16 @@ static void Task_Tick(void)
         return;
     }
 
+    /* E approach: the bay mouth is where the line ends, so a short loss here
+       already means "at the mouth". Hold still, then creep in. This must run
+       before the 2000ms branch below and before the E_MAX_MM guard. */
+    if (g_task_phase == TASK_FOLLOW && odo >= E_CREEP_FROM_MM
+        && g_lost_count > LINE_TICKS(E_CREEP_LOST_MS))
+    {
+        Task_StartCreep(odo);
+        return;
+    }
+
     /* The line has been gone longer than the original firmware's own stop
        threshold (1.2s): it will not come back by itself, so park and prompt
        now instead of sitting silent until the 45s timeout. Gated on 300mm so
@@ -922,6 +972,14 @@ static void Task_Tick(void)
        trip it. */
     if (g_task_phase == TASK_FOLLOW && odo >= 300 && g_lost_count > LINE_LOST_STOP)
     {
+        /* Near E this is "the line ended at the bay mouth", not a fault:
+           finish the approach with a short straight creep instead of parking
+           wherever the line ran out. Further back it is a real loss. */
+        if (odo >= E_CREEP_FROM_MM)
+        {
+            Task_StartCreep(odo);
+            return;
+        }
         Task_RequestStop(TASK_ABORT);
         return;
     }
@@ -988,6 +1046,22 @@ static void Task_Tick(void)
         }
     }
 
+    /* Creep: hold still for the hold window, then drive the short run and
+       declare DONE. Deliberately ahead of the over-mileage guard: a creep
+       that ends at E_MAX_MM must still report DONE, not EMAX. */
+    if (g_task_phase == TASK_CREEP)
+    {
+        if (g_creep_ticks < E_CREEP_HOLD_TICKS)
+        {
+            g_creep_ticks++;
+        }
+        else if (odo >= g_creep_stop_odo_mm)
+        {
+            Task_RequestStop(TASK_DONE);
+        }
+        return;
+    }
+
     /* Safety net, deliberately after the arrival test above: if it ran first,
        one big odometer jump in the last tick (an encoder glitch, or a stop
        point clamped to E_MAX_MM) would report OVERMILE - a different LED
@@ -997,6 +1071,14 @@ static void Task_Tick(void)
     if ((g_task_phase == TASK_FOLLOW || g_task_phase == TASK_STRAIGHT)
         && odo >= E_MAX_MM)
     {
+        /* Hitting the ceiling while still following near E means the mouth
+           was missed by the lost-line detector (the 2026-12-07 run ended as
+           EMAX, 5 fast blinks never came). Creep in instead of faulting. */
+        if (g_task_phase == TASK_FOLLOW && odo >= E_CREEP_FROM_MM)
+        {
+            Task_StartCreep(odo);
+            return;
+        }
         Task_RequestStop(TASK_OVERMILE);
     }
 }
@@ -1722,6 +1804,12 @@ void TIM1_UP_IRQHandler(void)
                 turn100 = 100;
                 force_straight = 1;
             }
+            else if (g_task_phase == TASK_CREEP)
+            {
+                speed = g_base;
+                turn100 = 100;
+                force_straight = 1;
+            }
             else if (g_task_phase == TASK_FOLLOW && Task_OdoMm() < START_MASK_MM)
             {
                 speed = g_base;
@@ -1739,13 +1827,18 @@ void TIM1_UP_IRQHandler(void)
 #else
         if (force_straight)
         {
-            /* Locked straight run. The line is gone by design after the cut
-               point, so g_lost_count will climb past LINE_LOST_STOP (1200ms)
-               before the 480mm is covered; the lost-line branch below would
-               then zero the targets and park the car short of E. Give both
-               wheels the same target directly and leave that branch out. */
-            pidA.target = Line_ClampTarget(g_base);
-            pidB.target = Line_ClampTarget(g_base);
+            if (g_task_phase == TASK_CREEP && g_creep_ticks < E_CREEP_HOLD_TICKS)
+            {
+                /* The car has just been stopped at the E mouth; the creep is
+                   a separate manoeuvre, so it really stands still first. */
+                pidA.target = 0;
+                pidB.target = 0;
+            }
+            else
+            {
+                pidA.target = Line_ClampTarget(g_base);
+                pidB.target = Line_ClampTarget(g_base);
+            }
             g_outA = SpeedPID_Update(&pidA, g_encA);
             g_outB = SpeedPID_Update(&pidB, g_encB);
         }
