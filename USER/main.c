@@ -266,7 +266,7 @@ void TIM1_UP_IRQHandler(void)
         g_lost_ms = (u16)(line_follow.lost_ticks * CTRL_PERIOD_MS);
         g_lost = line_follow.lost_ticks != 0;
         g_error = line_follow.position / 10;
-        if (line_follow.state == LINE_LOST)
+        if (line_follow.state == LINE_LOST || line_follow.state == LINE_FINISHED)
         {
             g_base = 0;
             g_running = 0;
@@ -287,7 +287,7 @@ void TIM1_UP_IRQHandler(void)
 
     g_outA = SpeedPID_Update(&pidA, g_encA);
     g_outB = SpeedPID_Update(&pidB, g_encB);
-    if (sum)
+    if (target.left_q8 != 0 || target.right_q8 != 0)
     {
         Motor_Set(MOTOR_A, g_outA);
         Motor_Set(MOTOR_B, g_outB);
@@ -523,7 +523,7 @@ int main(void)
             OLED_ShowString(1, 1, "L:");
             OLED_ShowLineBits(g_line);
             OLED_ShowChar(1, 11, ' ');
-            OLED_ShowChar(1, 12, "-FGSX"[g_line_state]);
+            OLED_ShowChar(1, 12, "-FGSXARD"[g_line_state]);
             OLED_ShowNum(1, 13, g_lost_ms, 4);
 
 #if ENC_A_DEBUG

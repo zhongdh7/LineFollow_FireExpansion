@@ -33,12 +33,29 @@ typedef enum
     LINE_TRACKING,
     LINE_GAP,
     LINE_SEARCHING,
-    LINE_LOST
+    LINE_LOST,
+    LINE_BAR_ALIGN,
+    LINE_BAR_STRAIGHT,
+    LINE_FINISHED
 } LineState;
 
 typedef struct
 {
+    uint8_t previous_mask;
+    uint8_t wide_ticks;
+    uint8_t edge_ticks[2];
+    float edge_x[2];
+    float edge_y[2];
+    float yaw_error_rad;
+    float distance_mm;
+    uint16_t motion_ticks;
+    uint8_t settled_ticks;
+} Crossbar;
+
+typedef struct
+{
     LineState state;
+    Crossbar bar;
     int speed_q8;
     int steer_q8;           /* Positive means turn right. */
     int position;           /* Filtered, normalized [-200..+200] across 8 probes. */
