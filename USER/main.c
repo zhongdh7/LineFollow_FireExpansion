@@ -89,7 +89,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
        100 = keep SCALE(50) = 40, 80 = 80% of that = 32 (in use),
        20 = one fifth of that = 8.
    Put it back to 100 to get the full scaled steering back. */
-#define TURN_SCALE_PCT   70
+#define TURN_SCALE_PCT   65
 #define TURN_SCALE(v)    (((v) * TURN_SCALE_PCT) / 100)
 
 /* ---- line sampling tick ----------------------------------------------
@@ -130,7 +130,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    (turn100 at 0 / 200): it now follows the steering command, not the raw
    error, so a saturated knee does not over-brake the outer lanes. 100 = the
    forward part reaches zero at full lock, 0 = turning never slows down. */
-#define DEFAULT_LINE_KP  TURN_SCALE(SCALE(50))  /* 50 nominal -> 40 -> 32 */
+#define DEFAULT_LINE_KP  TURN_SCALE(SCALE(50))  /* 50 nominal -> 40 -> 26 */
 #define LINE_TURN_MIN    0       /* clamp on turn100 (right-wheel share) */
 #define LINE_TURN_MAX    200
 /* Soft knee on the steering input. Full gain up to one probe slot of
