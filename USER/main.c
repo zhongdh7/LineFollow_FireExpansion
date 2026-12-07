@@ -114,7 +114,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define LEFT_RIGHT_SWAP  0       /* 0: A gets the left target, B gets the right target */
 #define START_STRAIGHT_TICKS CTRL_TICKS(300)  /* 300ms straight assist after start */
 #define ENC_A_DEBUG      0       /* 1 = temporary encoder A debug page; 0 = normal E/T/OA/OB page */
-#define DEFAULT_BASE     SCALE(8)   /* 10 counts/tick at 100% = straight speed */
+#define DEFAULT_BASE     SCALE(7)   /* 10 counts/tick at 100% = straight speed */
 /* Steering authority.
    The line error is measured in "sensor slots": -2 = line two slots to the
    left of centre, +2 = two slots to the right, and half slots in between.
@@ -323,6 +323,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define LINE_CONF_EDGE_DROP  35
 #define LINE_CONF_EDGE_WAIT  38
 #define LINE_CONF_EDGE_KEEP  90
+#define LINE_CONF_ENABLE     0        /* 置信度过滤总开关：0 = 关闭（对照实验），1 = 开启 */
 #define LINE_EDGE_CONFIRM_MS     ((SENSOR_PITCH_MM * 1000) / (4 * LINE_RUN_MM_S))
 #define LINE_EDGE_CONFIRM_TICKS  LINE_TICKS(LINE_EDGE_CONFIRM_MS)
 
@@ -435,6 +436,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    +-2.6% band around E_J3_MM. */
 #define START_MASK_MM     200   /* ignore black events for the first 200mm   */
 #define E_CUT_MM         3850   /* stop correcting, lock the wheels straight */
+#define E_CUT_ENABLE        0  /* 0 = 不切直线，一直循迹（诊断用）；1 = 正常切 */
 #define E_RUN_MM          480   /* cut point -> bag centre (479.5 true)      */
 #define E_J3_MM          3970   /* J3 junction (3972 true)                   */
 #define E_J_WIN_MM        105   /* +-2.6% of E_J3_MM: 1.5% ruler + 1% calib  */
@@ -965,7 +967,7 @@ static void Task_Tick(void)
 
     if (g_task_phase == TASK_FOLLOW)
     {
-        if (odo >= E_CUT_MM)
+        if (E_CUT_ENABLE && odo >= E_CUT_MM)
         {
             /* Cut point: the nose already points along the E niche axis, so
                stop correcting and lock both wheels equal. From here the
@@ -1185,6 +1187,14 @@ static u8 Line_Confidence(u8 black)
     u8 drop = 0;
     u8 i;
     u8 n = 0;
+
+    /* 对照实验：LINE_CONF_ENABLE = 0 时整段过滤旁路——掩码原样返回、置信度恒 100，
+       用来对比"有过滤/无过滤"两种表现。 */
+    if (!LINE_CONF_ENABLE)
+    {
+        g_line_conf = 100;
+        return black;
+    }
 
     for (i = 0; i < SENSOR_CH; i++)
     {

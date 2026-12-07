@@ -1,13 +1,15 @@
 *** Using Compiler 'V5.06 update 7 (build 960)', folder: 'C:\Keil_v5\ARM\ARMCC\Bin'
 Build target 'Tb6612demo'
 compiling main.c...
-main.c(531): warning:  #177-D: variable "g_speed_kp"  was declared but never referenced
+main.c(1199): warning:  #128-D: loop is not reachable
+      for (i = 0; i < SENSOR_CH; i++)
+main.c(533): warning:  #177-D: variable "g_speed_kp"  was declared but never referenced
   static float g_speed_kp = DEFAULT_SPEED_KP;
-main.c(532): warning:  #177-D: variable "g_speed_ki"  was declared but never referenced
+main.c(534): warning:  #177-D: variable "g_speed_ki"  was declared but never referenced
   static float g_speed_ki = DEFAULT_SPEED_KI;
-main.c: 2 warnings, 0 errors
+main.c: 3 warnings, 0 errors
 linking...
-Program Size: Code=11964 RO-data=1788 RW-data=232 ZI-data=2080  
+Program Size: Code=11620 RO-data=1788 RW-data=232 ZI-data=2080  
 FromELF: creating hex file...
-"..\OBJ\Minibalance.axf" - 0 Error(s), 2 Warning(s).
-Build Time Elapsed:  00:00:02
+"..\OBJ\Minibalance.axf" - 0 Error(s), 3 Warning(s).
+Build Time Elapsed:  00:00:03
