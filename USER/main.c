@@ -114,7 +114,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define LEFT_RIGHT_SWAP  0       /* 0: A gets the left target, B gets the right target */
 #define START_STRAIGHT_TICKS CTRL_TICKS(300)  /* 300ms straight assist after start */
 #define ENC_A_DEBUG      0       /* 1 = temporary encoder A debug page; 0 = normal E/T/OA/OB page */
-#define DEFAULT_BASE     SCALE(8)   /* 10 counts/tick at 100% = straight speed */
+#define DEFAULT_BASE     SCALE(7)   /* 10 counts/tick at 100% = straight speed */
 /* Steering authority.
    The line error is measured in "sensor slots": -2 = line two slots to the
    left of centre, +2 = two slots to the right, and half slots in between.
