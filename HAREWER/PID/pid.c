@@ -11,7 +11,7 @@ This matches the WHEELTEC speed-loop example. It does not need a
 separate integral term because the PWM output itself accumulates.
 **************************************************************************/
 
-void SpeedPID_Init(volatile SpeedPID *pid, float kp, float ki, int out_max)
+void SpeedPID_Init(SpeedPID *pid, float kp, float ki, int out_max)
 {
     pid->kp = kp;
     pid->ki = ki;
@@ -22,7 +22,7 @@ void SpeedPID_Init(volatile SpeedPID *pid, float kp, float ki, int out_max)
     pid->out_max = out_max;
 }
 
-void SpeedPID_Reset(volatile SpeedPID *pid)
+void SpeedPID_Reset(SpeedPID *pid)
 {
     pid->target = 0;
     pid->measured = 0;
@@ -30,10 +30,11 @@ void SpeedPID_Reset(volatile SpeedPID *pid)
     pid->last_error = 0;
 }
 
-int SpeedPID_Update(volatile SpeedPID *pid, int measured)
+int SpeedPID_Update(SpeedPID *pid, int measured)
 {
-    int error;
+    float error;
     float out;
+    float limit = (float)pid->out_max;
 
     pid->measured = measured;
 
@@ -52,15 +53,15 @@ int SpeedPID_Update(volatile SpeedPID *pid, int measured)
 
     /* Clamp the PI accumulator itself, not only the final output, so a
        saturated wheel does not build a huge integrator. */
-    if (pid->output > pid->out_max)  pid->output = pid->out_max;
-    if (pid->output < -pid->out_max) pid->output = -pid->out_max;
+    if (pid->output > limit)  pid->output = limit;
+    if (pid->output < -limit) pid->output = -limit;
 
     /* Feed-forward gives both wheels the same base PWM immediately at
        start-up. The PI then trims the left/right difference. */
-    out = pid->output + SPEED_KFF * (float)pid->target;
+    out = pid->output + SPEED_KFF * pid->target;
 
-    if (out > pid->out_max)  out = pid->out_max;
-    if (out < -pid->out_max) out = -pid->out_max;
+    if (out > limit)  out = limit;
+    if (out < -limit) out = -limit;
 
     pid->last_error = error;
 

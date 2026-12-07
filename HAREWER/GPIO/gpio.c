@@ -8,24 +8,18 @@ Motor direction:
     BIN1 = PB8, BIN2 = PB9
     STBY on the green TB6612 board is tied to 5V, not controlled by MCU.
 
-Line sensor (Yeabot LineFollower-8CH, 8 channels):
-    X1 -> PB5
-    X2 -> PB12
-    X3 -> PA8
-    X4 -> PB13
-    X5 -> PB14
-    X6 -> PA9
-    X7 -> PA10
-    X8 -> PA11
+Line sensor (8-channel parallel GPIO, X1..X8 left to right):
+    X1 -> PB5  (LED header J21)
+    X2 -> PB12 (General IO3 J20)
+    X3 -> PA8  (Comm header 4)
+    X4 -> PB13 (J31 pin 10)
+    X5 -> PB14 (J31 pin 9)
+    X6 -> PA9  (Comm header 3)
+    X7 -> PA10 (Comm header 3)
+    X8 -> PA11 (Comm header 3)
 
-    PA9/PA10 are USART1 TX/RX: free only while USE_SERIAL is 0 (default).
-    PA11 is 5V tolerant (PA0..PA7, PB0/PB1 are not), which is what a 5V
-    module needs; the OpenMV placeholder on PA11/PA12 is not implemented
-    anywhere, so X8 takes PA11 and PA12 stays free.
-
-Reserved:
-    Debug UART (optional) uses PA9/PA10 -- conflicts with X6/X7.
-    OpenMV placeholder: PA11 is now X8, PA12 remains free.
+PA9/PA10/PA11 are used by the 8-channel line sensor (USART1 debug disabled;
+remove CH340 J5 7-8 / 9-10 jumpers if installed).
 
 Button:
     PB15, onboard expansion-board button, active high.
@@ -73,9 +67,8 @@ void Sensor_Init(void)
 }
 
 /**************************************************************************
-Eight probes, one bit each, bit0 leftmost (or X1 .. X8 in module order).
-Black = 0, white = 1. The module's outputs are compared against the pot
-threshold on the module itself, so nothing here needs an ADC.
+8-channel line sensor mapping (bit0 = X1 physical left .. bit7 = X8 right).
+If mounted inverted (X8 on left), set LINE_REVERSE to 1 in USER/main.c.
 
 bit0 = X1 PB5
 bit1 = X2 PB12
@@ -85,9 +78,7 @@ bit4 = X5 PB14
 bit5 = X6 PA9
 bit6 = X7 PA10
 bit7 = X8 PA11
-
-If the car steers the wrong way the module is mounted the other way
-round: set LINE_REVERSE to 1 in main.c, which mirrors the bit order.
+White = 1, black = 0.
 **************************************************************************/
 u8 Sensor_Read(void)
 {

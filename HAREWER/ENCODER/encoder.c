@@ -11,13 +11,6 @@ On an A edge (PB3): if A == B, count++, else count--.
 On a B edge (PB4): if A != B, count++, else count--.
 ENCODER_A_SIGN flips the direction if the A/B wires or motor direction
 are opposite to the code's assumption.
-
-ISR discipline (fixed 2026-12-04): each EXTI handler clears its pending bit
-first and then samples the pins, so an edge arriving during the handler is
-re-latched instead of being wiped; readers use save/restore PRIMASK rather
-than __disable_irq()/__enable_irq() so an enclosing critical section stays
-closed. Counting semantics are unchanged: A is still a software 4x decode on
-PB3/PB4, B is still TIM3 encoder mode on PA6/PA7.
 **************************************************************************/
 
 static volatile int g_enc_a_sw = 0;
@@ -95,40 +88,19 @@ void Encoder_Init_TIM3(void)
 int Encoder_Read_A_SW(void)
 {
     int count;
-    u32 primask;
 
-    /* Save/restore PRIMASK instead of __enable_irq().
-       This function can be called from a context that already has interrupts
-       masked (main.c Task_Start() wraps its state clearing in a TIM1 mask).
-       A bare __enable_irq() would re-open that outer critical section early
-       and expose half-cleared state; restoring the saved PRIMASK keeps the
-       call transparent to the caller's interrupt state. */
-    primask = __get_PRIMASK();
     __disable_irq();
     count = g_enc_a_sw;
     g_enc_a_sw = 0;
-    __set_PRIMASK(primask);
+    __enable_irq();
 
     return count * ENCODER_A_SIGN;
 }
 
 int Encoder_Read_TIM3(void)
 {
-    int count;
-    u32 primask;
-
-    /* Same PRIMASK discipline as Encoder_Read_A_SW(): the read and the clear
-       must not be split by an interrupt that also touches this counter.
-       The read-to-clear window still costs at most one count if an edge
-       lands inside it (see the encoder fix note for the bound); the counter
-       is deliberately not read twice because adding the post-clear value
-       would return those counts again on the next call (double count). */
-    primask = __get_PRIMASK();
-    __disable_irq();
-    count = (short)TIM3->CNT;
+    int count = (short)TIM3->CNT;
     TIM3->CNT = 0;
-    __set_PRIMASK(primask);
-
     return count * ENCODER_B_SIGN;
 }
 
@@ -154,39 +126,30 @@ u32 Encoder_Get_A_E1(void)
 
 void EXTI3_IRQHandler(void)
 {
-    u8 a;
-    u8 b;
+    if (EXTI_GetITStatus(EXTI_Line3) != RESET)
+    {
+        u8 a = GPIO_ReadInputDataBit(GPIOB, GPIO_Pin_3);
+        u8 b = GPIO_ReadInputDataBit(GPIOB, GPIO_Pin_4);
 
-    /* Clear the pending bit BEFORE sampling the pins.
-       If a new edge lands after this clear, hardware sets the pending bit
-       again and the NVIC re-enters this handler once, so that edge is
-       serviced too. Clearing after the two GPIO reads would instead wipe an
-       edge that arrived between the reads and the clear - that edge would
-       never be counted (a lost quadrature step, 2 counts at 4x).
-       No double count: the increment below runs exactly once per handler
-       entry, and hardware sets the pending bit only on a new edge. */
-    EXTI_ClearITPendingBit(EXTI_Line3);
+        g_enc_a_e0++;
+        if (a == b) g_enc_a_sw++;
+        else        g_enc_a_sw--;
 
-    a = GPIO_ReadInputDataBit(GPIOB, GPIO_Pin_3);
-    b = GPIO_ReadInputDataBit(GPIOB, GPIO_Pin_4);
-
-    g_enc_a_e0++;
-    if (a == b) g_enc_a_sw++;
-    else        g_enc_a_sw--;
+        EXTI_ClearITPendingBit(EXTI_Line3);
+    }
 }
 
 void EXTI4_IRQHandler(void)
 {
-    u8 a;
-    u8 b;
+    if (EXTI_GetITStatus(EXTI_Line4) != RESET)
+    {
+        u8 a = GPIO_ReadInputDataBit(GPIOB, GPIO_Pin_3);
+        u8 b = GPIO_ReadInputDataBit(GPIOB, GPIO_Pin_4);
 
-    /* Same clear-first order as EXTI3; see the comment there. */
-    EXTI_ClearITPendingBit(EXTI_Line4);
+        g_enc_a_e1++;
+        if (a != b) g_enc_a_sw++;
+        else        g_enc_a_sw--;
 
-    a = GPIO_ReadInputDataBit(GPIOB, GPIO_Pin_3);
-    b = GPIO_ReadInputDataBit(GPIOB, GPIO_Pin_4);
-
-    g_enc_a_e1++;
-    if (a != b) g_enc_a_sw++;
-    else        g_enc_a_sw--;
+        EXTI_ClearITPendingBit(EXTI_Line4);
+    }
 }

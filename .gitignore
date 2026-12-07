@@ -2,6 +2,8 @@
 OBJ/*
 !OBJ/Minibalance.hex
 USER/Listings/
+USER/RTE/
+_build_latest.log
 
 # Keil per-user editor and debugger state (contains window layout, breakpoints)
 *.uvguix.*
