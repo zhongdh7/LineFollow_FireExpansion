@@ -438,16 +438,25 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define E_CUT_MM         3850   /* stop correcting, lock the wheels straight */
 #define E_CUT_ENABLE        0  /* 0 = 不切直线，一直循迹（诊断用）；1 = 正常切 */
 #define E_RUN_MM          480   /* cut point -> bag centre (479.5 true)      */
-#define E_J3_MM          3970   /* J3 junction (3972 true)                   */
-#define E_J_WIN_MM        105   /* +-2.6% of E_J3_MM: 1.5% ruler + 1% calib  */
-#define E_J_WIN_LO       (E_J3_MM - E_J_WIN_MM)      /* 3865 */
-#define E_J_WIN_HI       (E_J3_MM + E_J_WIN_MM)      /* 4075 */
+#define E_J3_MM          3970   /* J3 junction at the S start (3972 true)    */
+/* The odometer is zeroed at the button press, so E_J3_MM only holds for a
+   start on the S line. J3 itself is a physical point, so the search window is
+   made wide enough to find it from any start position: the route has no other
+   crossing this late, so the first junction after E_J_SEARCH_LO is J3.
+   (This used to be a +-2.6% band around 3970, which lost J3 completely when
+   the car was started further down the track.) */
+#define E_J_SEARCH_LO    3000   /* a junction after this counts as J3        */
+#define E_J_SEARCH_HI    4700   /* ... and before this                       */
 #define E_J_TO_STOP_MM    355   /* J3 -> bag centre = 479.5 - 125.0          */
+/* E-approach anchors relative to J3, so a different start position does not
+   move the creep trigger the way an absolute odometer threshold does. */
+#define E_J_TO_CREEP_MM   250   /* J3 -> "at the bay mouth" (355 - guard)    */
+#define E_J_EMAX_MM       700   /* J3 -> give up following and creep in      */
 /* Short brake at 0.21m/s still travels ~15-25mm, so trigger the brake this
    much before the target. Tune on the floor with a tape measure. */
 #define E_BRAKE_LEAD_MM    20
 /* E-mouth creep. When the lost-line fallback parks the car just short of the
-   bay (odometer >= E_CREEP_FROM_MM), stand still for E_CREEP_HOLD_MS and then
+   bay (near J3, see Task_NearBay), stand still for E_CREEP_HOLD_MS and then
    drive both wheels straight for E_CREEP_MM at E_CREEP_SPEED, so the car
    centre ends up inside the parking band. The band in the read-out document
    is 125..265mm behind the mouth line (measured to the car centre); 150mm is
@@ -934,6 +943,29 @@ static void Task_StartCreep(s32 odo)
     LOG("CREEP from %dmm to %dmm\r\n", (int)odo, (int)g_creep_stop_odo_mm);
 }
 
+/* True once the car is close enough to E that a lost line means "the bay
+   mouth". Anchored to J3 when it was seen (a physical point on the track, it
+   does not move with the start position); the absolute E_CREEP_FROM_MM is only
+   the fallback for a start that is already past the junction. */
+static u8 Task_NearBay(s32 odo)
+{
+    if (g_j_seen)
+    {
+        return (odo >= g_j_odo_mm + E_J_TO_CREEP_MM) ? 1 : 0;
+    }
+    return (odo >= E_CREEP_FROM_MM) ? 1 : 0;
+}
+
+/* Mileage ceiling for the over-mileage guard, same anchoring idea. */
+static s32 Task_MileCeiling(void)
+{
+    if (g_j_seen)
+    {
+        return g_j_odo_mm + E_J_EMAX_MM;
+    }
+    return E_MAX_MM;
+}
+
 /* 5ms tick, called from TIM1 after the odometer update. Decides the phase
    changes; the only bridge access it makes is the short brake inside
    Task_RequestStop (M4). */
@@ -956,10 +988,13 @@ static void Task_Tick(void)
     }
 
     /* E approach: the bay mouth is where the line ends, so a short loss here
-       already means "at the mouth". Hold still, then creep in. This must run
-       before the 2000ms branch below and before the E_MAX_MM guard. */
-    if (g_task_phase == TASK_FOLLOW && odo >= E_CREEP_FROM_MM
-        && g_lost_count > LINE_TICKS(E_CREEP_LOST_MS))
+       already means "at the mouth". Hold still, then creep in. "Here" is
+       anchored to J3 when it was seen (Task_NearBay), so the trigger does not
+       move with the start position. This must run before the 2000ms branch
+       below and before the over-mileage guard. */
+    if (g_task_phase == TASK_FOLLOW
+        && g_lost_count > LINE_TICKS(E_CREEP_LOST_MS)
+        && Task_NearBay(odo))
     {
         Task_StartCreep(odo);
         return;
@@ -975,7 +1010,7 @@ static void Task_Tick(void)
         /* Near E this is "the line ended at the bay mouth", not a fault:
            finish the approach with a short straight creep instead of parking
            wherever the line ran out. Further back it is a real loss. */
-        if (odo >= E_CREEP_FROM_MM)
+        if (Task_NearBay(odo))
         {
             Task_StartCreep(odo);
             return;
@@ -1011,7 +1046,7 @@ static void Task_Tick(void)
            is what cancels a rides-height / wheel-diameter odometer error
            accumulated over the 4m run. */
         if (!g_j_seen && g_black_hits >= J_HITS_NEEDED
-            && odo >= E_J_WIN_LO && odo <= E_J_WIN_HI)
+            && odo >= E_J_SEARCH_LO && odo <= E_J_SEARCH_HI)
         {
             g_j_seen = 1;
             g_j_odo_mm = odo;
@@ -1069,12 +1104,12 @@ static void Task_Tick(void)
        running phases, so DONE always wins a tie in the same tick; the limit
        only catches a target that was never reached. */
     if ((g_task_phase == TASK_FOLLOW || g_task_phase == TASK_STRAIGHT)
-        && odo >= E_MAX_MM)
+        && odo >= Task_MileCeiling())
     {
         /* Hitting the ceiling while still following near E means the mouth
            was missed by the lost-line detector (the 2026-12-07 run ended as
            EMAX, 5 fast blinks never came). Creep in instead of faulting. */
-        if (g_task_phase == TASK_FOLLOW && odo >= E_CREEP_FROM_MM)
+        if (g_task_phase == TASK_FOLLOW && Task_NearBay(odo))
         {
             Task_StartCreep(odo);
             return;
