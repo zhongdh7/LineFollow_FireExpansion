@@ -17,14 +17,16 @@ E1A             PB3            J31 第 12 脚，EXTI3 软件解码，5V 容忍
 E1B             PB4            J31 第 13 脚，EXTI4 软件解码，5V 容忍
 E2A             PA6            SPI1 排针
 E2B             PA7            SPI1 排针
-OUT1            PB5            LED 排针 J21
-OUT2            PB12           通用 IO3 J20
-OUT3            PA8            通信接口4
-OUT4            PB13           J31 第 10 脚（核心板引出IO）
-OUT5            PB14           J31 第 9 脚（核心板引出IO）
+X1              PB5            LED 排针 J21
+X2              PB12           通用 IO3 J20
+X3              PA8            通信接口4
+X4              PB13           J31 第 10 脚（核心板引出IO）
+X5              PB14           J31 第 9 脚（核心板引出IO）
+X6              PA9            通信接口3（串口调试关闭时才可用）
+X7              PA10           通信接口3（串口调试关闭时才可用）
+X8              PA11           通信接口3（5V 容忍）
 按键            PB15           扩展板板载按键，按下为高
 心跳            PA1            核心板红色 LED
-PA9/PA10        空闲            原串口调试已关闭，不用改接线
 OLED SCL        PB6            扩展板 OLED 座（3V3、GND、B6、B7）
 OLED SDA        PB7            扩展板 OLED 座
 OpenMV TX/RX    PA11/PA12      通信接口3，预留
@@ -79,18 +81,22 @@ OpenMV 以后还是用 PA11/PA12 预留，不和 OLED 共用。如果 OpenMV 只
 - 编码器 B 的 3.3V/GND 同样 3.3V 优先；PA6/PA7 不耐 5V。
 - PB3/PB4 在 J31 第 12/13 脚；JTAG 已关闭，SWD 保留。PB3 不要插超声波模块。
 
-## 循迹模块
+## 循迹模块（Yeabot LineFollower-8CH，8 路）
 
-- OUT1 → PB5
-- OUT2 → PB12
-- OUT3 → PA8
-- OUT4 → PB13（J31 第 10 脚）
-- OUT5 → PB14（J31 第 9 脚）
-- 5V/GND 从通信接口1 的 VCC3/GND 取，VCC3 选择 5V
-- 白 = 1，黑 = 0
-- 你的模块实际安装方向是 OUT5 在最左、OUT1 在最右；代码里 bit0～bit4 对应 OUT5～OUT1，所以 OLED 第 1 行从左到右就是实际从左到右。
+- X1 → PB5（LED 排针 J21）
+- X2 → PB12（通用 IO3 J20）
+- X3 → PA8（通信接口4）
+- X4 → PB13（J31 第 10 脚）
+- X5 → PB14（J31 第 9 脚）
+- X6 → PA9（通信接口3；串口调试 `USE_SERIAL` 必须保持 0）
+- X7 → PA10（通信接口3；同上）
+- X8 → PA11（通信接口3；PA11 是 5V 容忍脚，PA0~PA7 和 PB0/PB1 都不耐 5V，所以不用 PB0）
+- 5V/GND 从通信接口1 的 VCC3/GND 取，VCC3 选择 5V；模块自己的 8 个电位器用来定黑白阈值
+- 黑 = 0，白 = 1（0 = 检测到、1 = 未检测到）；OLED 第 3 行 `L:xxxxxxxx` 从左到右就是 X1～X8，挡黑线那位应变 0
+- 误差：`e10 = 5·Σ(2i−7)·c_i / Σc_i`，一个槽 = 10 个单位，范围 ±35；中间两路（X4/X5）同时压线时 e10 = 0
+- 模块装反（打舵方向相反）不用重接线：`main.c` 里把 `LINE_REVERSE` 改成 1，8 位整串镜像
 
-注意：PB13/PB14 也在 U6 的 TB6612 座上，不要插板载 TB6612 模块。串口默认关闭，PA9/PA10 空闲；循迹 OUT4/OUT5 保持在 PB13/PB14。
+注意：PB13/PB14 也在 U6 的 TB6612 座上，不要插板载 TB6612 模块。串口默认关闭，PA9/PA10 才能给 X6/X7 用。
 
 ## 循迹接线自检（不在主工程里）
 
@@ -111,13 +117,18 @@ OpenMV 以后还是用 PA11/PA12 预留，不和 OLED 共用。如果 OpenMV 只
 - 显示 4 行：
 
 ```text
-L:1B 11011  S-8
-E:+0 T:100
-A:+0 B:+0
-OA:+0 B:+0
+T:LINE RUN E-35
+D:4102 S:4459
+L:11111111 C100
+A:76341 B:76312
 ```
 
-- 第 1 行末尾的 `S` 是路线斜率（Q8 定点，最近 480ms 的 `de/dS`），趋势预判就是拿它乘 `LINE_TREND_LOOKAHEAD` 得到预判量；直线大约在 0，弯道会明显偏离 0，后面显示 4 位、符号在最左。
+- 第 1 行：`T:` 任务阶段，`RUN`/`IDLE`/`HOLD` 运行状态，`E` 后是误差（单位 0.1 槽，×10 显示）。
+- 第 2 行：`D:` 当前里程（mm），`S:` 任务停车点（mm）。
+- 第 3 行：`L:` 后 8 位就是 X1～X8 的原始电平（0 = 检测到黑线，1 = 未检测到）；`C` 是**检测置信度 0~100**（见"检测置信度过滤"）。
+- 第 4 行：`A/B` 两轮累计编码器计数（标定与平衡用）。
+
+- 第 2 行的 `S` 是任务停车点；路线斜率（Q8，最近 480ms 的 `de/dS`）不再单独显示，趋势预判就是拿它乘 `LINE_TREND_LOOKAHEAD` 得到预判量。
 - 如果 OLED 不亮，先查 OLED 座方向、3V3/GND，再查 PB6/PB7 有没有被别的模块占用。
 - 当前 `ENC_A_DEBUG 1`，第 2/3/4 行显示 `A/B`、PB3/PB4 原始电平、E0/E1 边沿计数。确认编码器 A 正常后，把 `USER/main.c` 里的 `ENC_A_DEBUG` 改成 0，恢复 E/T 和 OA/OB。
 
@@ -317,10 +328,12 @@ turn100 = 100 - DEFAULT_LINE_KP * (steer10 + trend10) / 10;
 - 方向：PA4/PA5、PB8/PB9。
 - 编码器 A：PB3/PB4，EXTI3/EXTI4 软件 4 倍频解码；JTAG 关闭、SWD 保留。
 - 编码器 B：TIM3 PA6/PA7。
-- `100us`（10kHz）循迹中断：TIM4。只做 `Sensor_Read()` + `Line_Control()`，把 `g_speed`/`g_turn100` 交给 TIM1 去执行。72MHz 先 720 分频到 100kHz，再 10 分频到 10kHz；读 5 个 GPIO 加一遍整数运算大约几微秒，占 CPU 个位数百分比，但“探头看到线偏了”到“目标差速改变”的延迟从最多 1ms 降到最多 0.1ms。频率由 `LINE_TICK_HZ` 定义（`LINE_TICKS(ms) = ms * 10` 是换算），`LINE_TIM_PSC = 719` 是 100kHz 那一级分频。优先级比 TIM1 低，不会打断速度环。
+- `100us`（10kHz）循迹中断：TIM4。只做 `Sensor_Read()` + `Line_Confidence()` + `Line_Control()`，把 `g_speed`/`g_turn100` 交给 TIM1 去执行。72MHz 先 720 分频到 100kHz（`LINE_TIM_PSC = 719`），再 10 分频到 10kHz（`ARR = 9`）；读 8 个 GPIO 加一遍整数运算约 1~2 千周期，一拍有 7200 周期，余量够。频率由 `LINE_TICK_HZ` 定义（`LINE_TICKS(ms) = ms * 10` 是换算）。2026-12-07 曾降到 2kHz 观察单拍毛刺，最终按实测效果提到 10kHz；再往上（20kHz）中断会吃掉近一半 CPU，主循环会被拖慢。优先级比 TIM1 低，不会打断速度环。
 - 注意：**传感器采样率不是轮子反应速度的上限**。转向结果每 100us 更新一次，但 TIM1 每 5ms 才把它交给速度环和 PWM，所以车轮的实际反应周期仍然是 5ms。想再快只能动 `CTRL_PERIOD_MS`，而它受编码器分辨率限制（见下一条）。
+- **检测置信度过滤**（`Line_Confidence()`，`LINE_CONF_*`）：只处理最外侧两路（X1/X2、X7/X8），X3~X6 的判定不变。① 外侧独自黑、中间 X3~X6 全白 → 反光嫌疑：刚冒头的剔除（`LINE_CONF_EDGE_DROP = 35`），已连续压线 ≥ `LINE_EDGE_CONFIRM_TICKS`（`LINE_EDGE_CONFIRM_MS` = 半个槽距 4mm ÷ `LINE_RUN_MM_S` ≈ 10ms）的保留（`LINE_CONF_EDGE_KEEP = 90`）；② 外侧孤立、中间有线 → 确认前置信度 `LINE_CONF_EDGE_WAIT = 38`（这一拍沿用上一拍输出），确认后 85；③ 其他：1 路黑 85、多路 100。低于 `LINE_CONF_MIN = 40` 的拍不参与控制，沿用上一拍输出。OLED 第 3 行 `C` 字段显示 0~100。
+- **模块物理距离**：8 探头、间距 8mm、感知宽度 56mm，标称检测距离 1mm~10cm，装车建议离地 10mm 左右（`SENSOR_PITCH_MM` / `SENSOR_SPAN_MM` / `SENSOR_MOUNT_MM`，只作距离参考，不硬编码进控制律）。
 - `5ms`（200Hz）控制中断：TIM1。周期由 `CTRL_PERIOD_MS` 定义，`Timer1_Init` 按它算装载值；**所有速度单位都是“每拍编码器计数”**，改周期要按比例同步改 `DEFAULT_BASE`、`SPEED_KFF`、`DEFAULT_SPEED_KP`、`LINE_SPEED_DROP`，时间常数用 `CTRL_TICKS(ms)` 写就不用管。速度环没有跟着做到 1ms，因为 5ms 一拍才 10 个编码器计数，1ms 只剩 2 个，量化误差 25% 以上，测速反而更不准。
-- 循迹：PB5/PB12/PA8/PB13/PB14。
+- 循迹：PB5/PB12/PA8/PB13/PB14/PA9/PA10/PA11（8 路）。
 - 按键：PB15，高电平触发。
 - 调试串口默认关闭，`USE_SERIAL 0`；要用就改成 1，USART1 PA9/PA10，115200。
 - 串口命令解析默认关闭，`USE_SERIAL_CMD 0`；以后要在线调 PID 再改成 1。
@@ -357,5 +370,5 @@ turn100 = 100 - DEFAULT_LINE_KP * (steer10 + trend10) / 10;
 
 ## 已验证和未验证
 
-- 已核对：不使用 U6 板载 TB6612 模块；串口默认关闭，PA9/PA10 空闲；PB13/PB14、PB3/PB4 都是 5V 容忍脚；JTAG 已关闭，SWD 保留。
+- 已核对：不使用 U6 板载 TB6612 模块；串口默认关闭（PA9/PA10 给循迹 X6/X7）；PB13/PB14、PB3/PB4 都是 5V 容忍脚；JTAG 已关闭，SWD 保留。
 - 未验证：没有用 Keil 编译，没有烧录，没有接实物测试；OLED 驱动、软件编码器解码和起步直行需要实物确认。
