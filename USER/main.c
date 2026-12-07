@@ -452,7 +452,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    centre ends up inside the parking band. The band in the read-out document
    is 125..265mm behind the mouth line (measured to the car centre); 150mm is
    a first guess, tune it with a tape measure. */
-#define E_CREEP_MM        420
+#define E_CREEP_MM        470
 #define E_CREEP_SPEED       4
 #define E_CREEP_HOLD_MS   150
 #define E_CREEP_FROM_MM  3800
