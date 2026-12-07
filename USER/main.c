@@ -105,8 +105,8 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    encoder needs a few counts per tick to measure speed with usable
    resolution - that, not this sampling rate, is the real ceiling on how
    fast the wheels can react. */
-#define LINE_TICK_HZ     2000                         /* line samples per second */
-#define LINE_TICKS(ms)   ((ms) * (LINE_TICK_HZ / 1000))/* 2 ticks per ms */
+#define LINE_TICK_HZ     10000                        /* line samples per second */
+#define LINE_TICKS(ms)   ((ms) * (LINE_TICK_HZ / 1000))/* 10 ticks per ms */
 #define LINE_TIM_PSC     719                          /* 72MHz / 720 = 100kHz */
 
 #define DEFAULT_SPEED_KP 24.0f
@@ -143,16 +143,16 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 
 /* ---- 误差一阶低通（治直线抖动） --------------------------------------
    8 路数字探头在"线正好压在两个探头之间"时，读数会在相邻两档之间来回跳，
-   一档就是 error10 的 10 个单位（半个槽是 5）。控制律跑在 500µs 一拍上，
-   但真正下发到速度环的是每 5ms 那一刻的瞬时值——等于从 10 个采样里随机挑一个
+   一档就是 error10 的 10 个单位（半个槽是 5）。控制律跑在 100µs 一拍上，
+   但真正下发到速度环的是每 5ms 那一刻的瞬时值——等于从 50 个采样里随机挑一个
    当平均值用，于是直线上左右轮目标在 6/6 和 5/7 之间来回蹦，车就抖。
-   这里加一阶低通，时间常数按"除数 × 0.5ms"算、而不是按采样个数算，换控制
+   这里加一阶低通，时间常数按"除数 × 0.1ms"算、而不是按采样个数算，换控制
    周期时只改这个除数：
-       τ ≈ LINE_ERR_FILT_DIV × 0.5ms = 16 × 0.5ms = 8ms
+       τ ≈ LINE_ERR_FILT_DIV × 0.1ms = 80 × 0.1ms = 8ms
    0.2m/s 下 8ms 只走 1.6mm，远小于 8mm 的探头间距，几乎不引入转向迟滞。
    状态存 Q8（error10 << 8），避免整数除法把小于除数的差值抹成 0（死区）。
    LINE_ERR_FILT_DIV = 1 表示直通，即关闭滤波。 */
-#define LINE_ERR_FILT_DIV  16
+#define LINE_ERR_FILT_DIV  80
 
 /* ---- 轮速目标上限（教程里唯一真正值得抄的工程细节） ------------------
    目标单位是"每 5ms 的编码器计数"，速度环用 SPEED_KFF 把它换成 PWM：
@@ -204,7 +204,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    100 表示满舵时前进分量降到 0，半个舵量时只降一半。它跟的是"转向
    有多大"，不是误差有多大——拐点软化之后舵量会饱和，按误差扣速度会
    把最外圈扣得比实际转向更狠。0 = 转弯不减速。 */
-#define LINE_CORNER_DROP  150
+#define LINE_CORNER_DROP  110
 /* Corrections smaller than this do not slow the car down. Without it a
    straight-line weave (corr 12-24, i.e. half a probe slot) also pumps the
    speed up and down, which is a second oscillator feeding the weave. */
@@ -213,7 +213,7 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    在弯道里是"持续大"。用 τ≈16ms 的低通 + 30/18 滞回把两者分开，直线完全
    不降速，弯道照降。FILT_DIV 按 500us 的采样周期算：32 × 500us ≈ 16ms。
    关闭这套（退回瞬时降速）把 LINE_CORNER_ON 设 0 即可。 */
-#define LINE_CORNER_FILT_DIV 32
+#define LINE_CORNER_FILT_DIV 160
 #define LINE_CORNER_ON    26
 #define LINE_CORNER_OFF   16
 /* 用户 2026-12-04 的思路：中间三路（bit1/bit2/bit3）同时压线，说明车基本
@@ -310,17 +310,20 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    现象：直线行驶时 X1/X8（或 X2/X7）偶尔报黑，按满舵算会把车头一甩，
    而中间几路明明是白的——这是反光/边缘的孤立检测，不是线真的跑到边上。
    规则（只动最外侧两路，X3~X6 的判定一律不变）：
-     1) 孤立远端（自己黑、更靠中间的邻居也白）+ 中间 X3~X6 有黑：线在中间，
-        孤立远端按反光剔除，置信度 -40；
+     1) 孤立远端（自己黑、更靠中间的邻居也白）+ 中间 X3~X6 有黑：
+        只剔除"刚出现"的外侧（连续报黑不足 LINE_EDGE_CONFIRM_TICKS），
+        置信度 65；连续超过该时间说明是真弯，保留该路，置信度 90；
      2) 孤立远端单独出现、且上一拍误差还很小（车正走直线）：要连续
-        LINE_EDGE_CONFIRM_TICKS 拍都报黑才采信（半个槽距÷车速 ≈ 20ms），
-        确认前置信度记为低，这一拍不参与控制，保持上一拍输出；
+        LINE_EDGE_CONFIRM_TICKS 拍都报黑才采信（半个槽距÷车速 ≈ 10ms），
+        确认前置信度 38（低于 LINE_CONF_MIN，这一拍保持上一拍输出），
+        确认后置信度 85；
      3) 其他情况按原逻辑采信，置信度 100。
    置信度存 g_line_conf（0~100），OLED 第 3 行 C 字段显示。 */
 #define LINE_CONF_MIN        40
-#define LINE_CONF_EDGE_DROP  40
-#define LINE_CONF_EDGE_WAIT  30
-#define LINE_EDGE_CONFIRM_MS     ((SENSOR_PITCH_MM * 1000) / (2 * LINE_RUN_MM_S))
+#define LINE_CONF_EDGE_DROP  35
+#define LINE_CONF_EDGE_WAIT  38
+#define LINE_CONF_EDGE_KEEP  90
+#define LINE_EDGE_CONFIRM_MS     ((SENSOR_PITCH_MM * 1000) / (4 * LINE_RUN_MM_S))
 #define LINE_EDGE_CONFIRM_TICKS  LINE_TICKS(LINE_EDGE_CONFIRM_MS)
 
 /* ---- wheel balance ----------------------------------------------------
@@ -1148,7 +1151,7 @@ static int Line_ClampTarget(int t)
    干净的 0/1 输入只在边缘处才有增益，这正是要补的那一段。
    QTR_SOFT = 0 可退回原来的“命中数取整”。 */
 #define QTR_SOFT          1
-#define QTR_SOFT_SHIFT    1     /* IIR 时间常数 = 2^1 拍 = 1ms @2kHz */
+#define QTR_SOFT_SHIFT    3     /* IIR 时间常数 = 2^3 拍 = 0.8ms @10kHz */
 
 static volatile s16 g_qtr_c[SENSOR_CH];
 
@@ -1217,15 +1220,26 @@ static u8 Line_Confidence(u8 black)
         }
         else
         {
-            g_line_conf = 70;
+            g_line_conf = 85;
         }
         return black;
     }
 
     if (drop && inner)
     {
-        black &= (u8)~drop;
-        g_line_conf = (u8)(100 - LINE_CONF_EDGE_DROP);
+        u8 keep = 0;
+        u8 d;
+
+        /* 外侧孤立但内侧有线：连续压线够久就是真弯，保留；只剔除刚冒头的毛刺 */
+        for (d = 0; d < SENSOR_CH; d++)
+        {
+            if ((drop & (1u << d)) && g_edge_cnt[d] >= LINE_EDGE_CONFIRM_TICKS)
+            {
+                keep |= (u8)(1u << d);
+            }
+        }
+        black &= (u8)~(drop & (u8)~keep);
+        g_line_conf = keep ? LINE_CONF_EDGE_KEEP : (u8)(100 - LINE_CONF_EDGE_DROP);
         return black;
     }
 
@@ -1462,10 +1476,14 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     if (*turn100 < LINE_TURN_MIN) *turn100 = LINE_TURN_MIN;
     if (*turn100 > LINE_TURN_MAX) *turn100 = LINE_TURN_MAX;
 
-    /* 中间三路同时压线 = 车基本骑在线上。这时如果还按记忆斜率/趋势前馈
+    /* 中间几路同时压线 = 车基本骑在线上。这时如果还按记忆斜率/趋势前馈
        继续拧，反而会把车往弯里带；直接走直线，等线偏到边上再交给正常
-       比例控制。开关见 LINE_MID3_STRAIGHT。 */
-    if (LINE_MID3_STRAIGHT && (black & 0x3C) == 0x3C)   /* 8 路时的中间四路 */
+       比例控制。开关见 LINE_MID3_STRAIGHT。
+       但"宽黑"不是骑线，是线在车底下急转：8 路模块在急弯顶点会一次压黑
+       6~8 路，若这时还强制直行，车就直着穿出弯道（实测外圈那个急弯直接
+       走了直线出去）。所以只在黑块不宽时走直线；宽黑交给质心判方向——
+       压黑更宽的那一侧就是线拐过去的方向。 */
+    if (LINE_MID3_STRAIGHT && (black & 0x3C) == 0x3C && count <= 4)   /* 8 路时的中间四路 */
     {
         *turn100 = 100;
         g_recover_left = 0;   /* 不再从丢线时的舵量慢慢放回 */
@@ -1989,7 +2007,7 @@ int main(void)
     OLED_Clear();
 
     Timer1_Init((u16)(CTRL_PERIOD_MS * 10 - 1), 7199);
-    Timer4_Init((u16)(100000 / LINE_TICK_HZ - 1), LINE_TIM_PSC);  /* 100kHz / 50 = 2kHz */
+    Timer4_Init((u16)(100000 / LINE_TICK_HZ - 1), LINE_TIM_PSC);  /* 100kHz / 10 = 10kHz */
 
     LOG("\r\nFire expansion line-follow\r\n");
     LOG("Motor: PB10/PB11/PA4/PA5/PB8/PB9\r\n");

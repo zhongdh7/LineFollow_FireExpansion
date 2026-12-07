@@ -328,9 +328,9 @@ turn100 = 100 - DEFAULT_LINE_KP * (steer10 + trend10) / 10;
 - 方向：PA4/PA5、PB8/PB9。
 - 编码器 A：PB3/PB4，EXTI3/EXTI4 软件 4 倍频解码；JTAG 关闭、SWD 保留。
 - 编码器 B：TIM3 PA6/PA7。
-- `500us`（2kHz）循迹中断：TIM4。只做 `Sensor_Read()` + `Line_Control()`，把 `g_speed`/`g_turn100` 交给 TIM1 去执行。72MHz 先 720 分频到 100kHz，再 50 分频到 2kHz；读 8 个 GPIO 加一遍整数运算约几微秒。**采样率原来是 10kHz（100us），2026-12-07 降到 2kHz**：单拍毛刺不再被逐拍当成真值吃掉，给"置信度确认"留出判断时间；0.2m/s 下 500us 只走 0.1mm，远小于 8mm 探头间距。频率由 `LINE_TICK_HZ` 定义（`LINE_TICKS(ms) = ms * 2` 是换算），`LINE_TIM_PSC = 719` 是 100kHz 那一级分频。优先级比 TIM1 低，不会打断速度环。
-- 注意：**传感器采样率不是轮子反应速度的上限**。转向结果每 500us 更新一次，但 TIM1 每 5ms 才把它交给速度环和 PWM，所以车轮的实际反应周期仍然是 5ms。想再快只能动 `CTRL_PERIOD_MS`，而它受编码器分辨率限制（见下一条）。
-- **检测置信度过滤**（`Line_Confidence()`，`LINE_CONF_*`）：只处理最外侧两路（X1/X2、X7/X8），X3~X6 的判定不变。① 孤立远端（自己黑、靠中间的邻居白）且中间 X3~X6 有黑 → 判为反光，从本拍掩码剔除，置信度 60；② 孤立远端单独出现、且上一拍误差 ≤2 槽（车正走直线）→ 要连续 `LINE_EDGE_CONFIRM_TICKS`（半个槽距 4mm ÷ 0.2m/s ≈ 20ms）都报黑才采信，确认前置信度 30、这一拍保持上一拍输出；③ 其他 100。OLED 第 3 行 `C` 字段显示 0~100。
+- `100us`（10kHz）循迹中断：TIM4。只做 `Sensor_Read()` + `Line_Confidence()` + `Line_Control()`，把 `g_speed`/`g_turn100` 交给 TIM1 去执行。72MHz 先 720 分频到 100kHz（`LINE_TIM_PSC = 719`），再 10 分频到 10kHz（`ARR = 9`）；读 8 个 GPIO 加一遍整数运算约 1~2 千周期，一拍有 7200 周期，余量够。频率由 `LINE_TICK_HZ` 定义（`LINE_TICKS(ms) = ms * 10` 是换算）。2026-12-07 曾降到 2kHz 观察单拍毛刺，最终按实测效果提到 10kHz；再往上（20kHz）中断会吃掉近一半 CPU，主循环会被拖慢。优先级比 TIM1 低，不会打断速度环。
+- 注意：**传感器采样率不是轮子反应速度的上限**。转向结果每 100us 更新一次，但 TIM1 每 5ms 才把它交给速度环和 PWM，所以车轮的实际反应周期仍然是 5ms。想再快只能动 `CTRL_PERIOD_MS`，而它受编码器分辨率限制（见下一条）。
+- **检测置信度过滤**（`Line_Confidence()`，`LINE_CONF_*`）：只处理最外侧两路（X1/X2、X7/X8），X3~X6 的判定不变。① 外侧独自黑、中间 X3~X6 全白 → 反光嫌疑：刚冒头的剔除（`LINE_CONF_EDGE_DROP = 35`），已连续压线 ≥ `LINE_EDGE_CONFIRM_TICKS`（`LINE_EDGE_CONFIRM_MS` = 半个槽距 4mm ÷ `LINE_RUN_MM_S` ≈ 10ms）的保留（`LINE_CONF_EDGE_KEEP = 90`）；② 外侧孤立、中间有线 → 确认前置信度 `LINE_CONF_EDGE_WAIT = 38`（这一拍沿用上一拍输出），确认后 85；③ 其他：1 路黑 85、多路 100。低于 `LINE_CONF_MIN = 40` 的拍不参与控制，沿用上一拍输出。OLED 第 3 行 `C` 字段显示 0~100。
 - **模块物理距离**：8 探头、间距 8mm、感知宽度 56mm，标称检测距离 1mm~10cm，装车建议离地 10mm 左右（`SENSOR_PITCH_MM` / `SENSOR_SPAN_MM` / `SENSOR_MOUNT_MM`，只作距离参考，不硬编码进控制律）。
 - `5ms`（200Hz）控制中断：TIM1。周期由 `CTRL_PERIOD_MS` 定义，`Timer1_Init` 按它算装载值；**所有速度单位都是“每拍编码器计数”**，改周期要按比例同步改 `DEFAULT_BASE`、`SPEED_KFF`、`DEFAULT_SPEED_KP`、`LINE_SPEED_DROP`，时间常数用 `CTRL_TICKS(ms)` 写就不用管。速度环没有跟着做到 1ms，因为 5ms 一拍才 10 个编码器计数，1ms 只剩 2 个，量化误差 25% 以上，测速反而更不准。
 - 循迹：PB5/PB12/PA8/PB13/PB14/PA9/PA10/PA11（8 路）。
