@@ -254,6 +254,7 @@ void TIM1_UP_IRQHandler(void)
 #else
     if (g_base > 0)
     {
+        LineState previous_state = line_follow.state;
 #if LEFT_RIGHT_SWAP
         LineFollow_FeedOdometry(&line_follow, g_encB, g_encA);
 #else
@@ -262,6 +263,12 @@ void TIM1_UP_IRQHandler(void)
         target = LineFollow_Update(&line_follow, votes, g_base,
                                    g_line_kp * g_turn_scale / 10,
                                    (g_encA + g_encB) / 2);
+        if (line_follow.state != previous_state &&
+            (line_follow.state == LINE_BAR_ALIGN || line_follow.state == LINE_BAR_STRAIGHT))
+        {
+            SpeedPID_Reset(&pidA);
+            SpeedPID_Reset(&pidB);
+        }
         g_line_state = line_follow.state;
         g_lost_ms = (u16)(line_follow.lost_ticks * CTRL_PERIOD_MS);
         g_lost = line_follow.lost_ticks != 0;

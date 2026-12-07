@@ -49,7 +49,6 @@ typedef struct
     float yaw_error_rad;
     float distance_mm;
     uint16_t motion_ticks;
-    uint8_t settled_ticks;
 } Crossbar;
 
 typedef struct

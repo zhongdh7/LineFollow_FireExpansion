@@ -8,7 +8,7 @@ static const float TRACK_WIDTH_MM = 119.2f;
 static const float SENSOR_AHEAD_MM = 115.0f;
 static const float SENSOR_HALF_SPAN_MM = 35.0f; /* 3.5 * 10mm across 8 probes */
 static const float BAR_DRIVE_MM = 420.0f;
-static const float BAR_YAW_TOLERANCE_RAD = 0.025f;
+static const float BAR_YAW_TOLERANCE_RAD = 0.05236f; /* 3 degrees; trim the rest while driving. */
 static const float TRAJ_STEP_MM = 8.0f;
 static const float PRED_STEP_MM = 11.0f;
 static const float PRED_MIN_SPAN_MM = 32.0f;
@@ -31,7 +31,6 @@ enum
     WIDE_MIN_PROBES = 4,
     BAR_EDGE_MEMORY_TICKS = 800 / LINE_PERIOD_MS,
     BAR_ALIGN_LIMIT_TICKS = 3000 / LINE_PERIOD_MS,
-    BAR_SETTLE_TICKS = 25 / LINE_PERIOD_MS,
     SPLIT_MIN_PROBES = 4,
     STRAIGHT_MAX_PROBES = 3,
     STRAIGHT_HOLD_TICKS = 14,
@@ -1184,49 +1183,38 @@ static int measure_crossbar(LineFollow *follow, uint8_t mask)
     return 1;
 }
 
-static LineTargets drive_crossbar(LineFollow *follow, int base_q8)
+static LineTargets drive_crossbar(LineFollow *follow, int base_q8, float ds_mm, float dtheta_rad)
 {
     Crossbar *bar = &follow->bar;
     LineTargets target = {0, 0};
     float remaining_mm;
     int cruise, trim;
 
-    if (!follow->odom_valid)
-    {
-        follow->state = LINE_LOST;
-        return target;
-    }
-    follow->odom_valid = 0;
-    bar->yaw_error_rad -= follow->odom_dtheta_rad;
+    bar->yaw_error_rad -= dtheta_rad;
     ++bar->motion_ticks;
     if (follow->state == LINE_BAR_ALIGN)
     {
-        if (bar->motion_ticks >= BAR_ALIGN_LIMIT_TICKS)
+        if (absf(bar->yaw_error_rad) > BAR_YAW_TOLERANCE_RAD)
         {
-            follow->state = LINE_LOST;
-            return target;
-        }
-        if (absf(bar->yaw_error_rad) <= BAR_YAW_TOLERANCE_RAD)
-        {
-            if (absf(follow->odom_dtheta_rad) > 0.005f || absf(follow->odom_ds_mm) > 0.5f)
-                bar->settled_ticks = 0;
-            else if (++bar->settled_ticks >= BAR_SETTLE_TICKS)
+            if (bar->motion_ticks >= BAR_ALIGN_LIMIT_TICKS)
             {
-                follow->state = LINE_BAR_STRAIGHT;
-                bar->distance_mm = 0.0f;
-                bar->motion_ticks = 0;
+                follow->state = LINE_LOST;
+                return target;
             }
+            trim = clamp((int)(absf(bar->yaw_error_rad) * 16.0f * LINE_SPEED_UNIT),
+                         2 * LINE_SPEED_UNIT, 3 * LINE_SPEED_UNIT);
+            target.left_q8 = bar->yaw_error_rad > 0.0f ? trim : -trim;
+            target.right_q8 = -target.left_q8;
             return target;
         }
-        bar->settled_ticks = 0;
-        trim = clamp((int)(absf(bar->yaw_error_rad) * 16.0f * LINE_SPEED_UNIT),
-                     LINE_SPEED_UNIT, 3 * LINE_SPEED_UNIT);
-        target.left_q8 = bar->yaw_error_rad > 0.0f ? trim : -trim;
-        target.right_q8 = -target.left_q8;
-        return target;
+        follow->state = LINE_BAR_STRAIGHT;
+        bar->distance_mm = 0.0f;
+        bar->motion_ticks = 0;
     }
-
-    bar->distance_mm += follow->odom_ds_mm;
+    else
+    {
+        bar->distance_mm += ds_mm;
+    }
     remaining_mm = BAR_DRIVE_MM - bar->distance_mm;
     if (remaining_mm <= 0.0f)
     {
@@ -1267,7 +1255,15 @@ LineTargets LineFollow_Update(LineFollow *follow, uint64_t votes,
         return targets;
     base_q8 = clamp(base_counts, 0, LINE_MAX_BASE_COUNTS) * LINE_SPEED_UNIT;
     if (follow->state == LINE_BAR_ALIGN || follow->state == LINE_BAR_STRAIGHT)
-        return drive_crossbar(follow, base_q8);
+    {
+        if (!follow->odom_valid)
+        {
+            follow->state = LINE_LOST;
+            return targets;
+        }
+        follow->odom_valid = 0;
+        return drive_crossbar(follow, base_q8, follow->odom_ds_mm, follow->odom_dtheta_rad);
+    }
     gain = clamp(gain, 0, LINE_MAX_GAIN);
 
     reading = read_line(votes, follow->last_position, follow->search_dir);
@@ -1278,7 +1274,8 @@ LineTargets LineFollow_Update(LineFollow *follow, uint64_t votes,
         follow->lost_ticks = 0;
         follow->position = 0;
         follow->odom_valid = 0;
-        return targets;
+        /* The measured edge is already in the current body frame. */
+        return drive_crossbar(follow, base_q8, 0.0f, 0.0f);
     }
 
     /* Advance body-frame history & predicted waypoints using encoder odometry. */
