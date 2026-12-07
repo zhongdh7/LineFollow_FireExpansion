@@ -25,7 +25,7 @@ Encoders:
     B: PA6/PA7 (TIM3)
 
 Line sensor:
-    OUT1 PB5, OUT2 PB12, OUT3 PA8, OUT4 PB13, OUT5 PB14
+    X1 PB5, X2 PB12, X3 PA8, X4 PB13, X5 PB14, X6 PA9, X7 PA10, X8 PB0
 
 OLED:
     Fire expansion board OLED socket: 3V3, GND, PB6 (SCL), PB7 (SDA).
@@ -93,19 +93,20 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define TURN_SCALE(v)    (((v) * TURN_SCALE_PCT) / 100)
 
 /* ---- line sampling tick ----------------------------------------------
-   The 5 probes are only 5 digital inputs, so they are read on their own
+   The 8 probes are only 8 digital inputs, so they are read on their own
    fast timer (TIM4) instead of once per control period. The chain is
-   72MHz / (719+1) = 100kHz, then / (9+1) = 10kHz: one sample every 100us,
-   which is about as fast as the TCRT5000 comparator can follow and about
-   as fast as this interrupt can run before it starts eating the main loop.
-   The whole steering decision (error -> speed/turn) runs inside it, so a
-   bend is noticed within 100us.
+   72MHz / (719+1) = 100kHz, then / (49+1) = 2kHz: one sample every 500us.
+   It used to run at 10kHz (one sample per 100us); the sample->decision
+   rate was lowered on purpose, so that a one-sample glitch is not consumed
+   by the control loop before it can be checked against the next sample.
+   At 0.2m/s 500us is 0.1mm of travel, still far below the 8mm probe pitch.
+   The whole steering decision (error -> speed/turn) runs inside it.
    TIM1 still applies the targets to the speed PI every 5ms, because the
    encoder needs a few counts per tick to measure speed with usable
    resolution - that, not this sampling rate, is the real ceiling on how
    fast the wheels can react. */
-#define LINE_TICK_HZ     10000                        /* line samples per second */
-#define LINE_TICKS(ms)   ((ms) * (LINE_TICK_HZ / 1000))/* 10 ticks per ms */
+#define LINE_TICK_HZ     2000                         /* line samples per second */
+#define LINE_TICKS(ms)   ((ms) * (LINE_TICK_HZ / 1000))/* 2 ticks per ms */
 #define LINE_TIM_PSC     719                          /* 72MHz / 720 = 100kHz */
 
 #define DEFAULT_SPEED_KP 24.0f
@@ -141,17 +142,17 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define LINE_KNEE_DIV    2       /* slope beyond the knee: /2 = half gain */
 
 /* ---- 误差一阶低通（治直线抖动） --------------------------------------
-   5 路数字探头在"线正好压在两个探头之间"时，读数会在相邻两档之间来回跳，
-   一档就是 error10 的 10 个单位（半个槽是 5）。控制律跑在 100µs 一拍上，
-   但真正下发到速度环的是每 5ms 那一刻的瞬时值——等于从 50 个采样里随机挑一个
-   当平均值用，于是直线上左右轮目标在 8/8 和 6/9 之间来回蹦，车就抖。
-   这里加一阶低通，时间常数按"除数 × 100µs"算、而不是按采样个数算，换控制
+   8 路数字探头在"线正好压在两个探头之间"时，读数会在相邻两档之间来回跳，
+   一档就是 error10 的 10 个单位（半个槽是 5）。控制律跑在 500µs 一拍上，
+   但真正下发到速度环的是每 5ms 那一刻的瞬时值——等于从 10 个采样里随机挑一个
+   当平均值用，于是直线上左右轮目标在 6/6 和 5/7 之间来回蹦，车就抖。
+   这里加一阶低通，时间常数按"除数 × 0.5ms"算、而不是按采样个数算，换控制
    周期时只改这个除数：
-       τ ≈ LINE_ERR_FILT_DIV × 0.1ms = 64 × 0.1ms = 6.4ms
-   0.21m/s 下 6.4ms 只走 1.3mm，远小于探头间距，所以几乎不引入转向迟滞。
+       τ ≈ LINE_ERR_FILT_DIV × 0.5ms = 16 × 0.5ms = 8ms
+   0.2m/s 下 8ms 只走 1.6mm，远小于 8mm 的探头间距，几乎不引入转向迟滞。
    状态存 Q8（error10 << 8），避免整数除法把小于除数的差值抹成 0（死区）。
    LINE_ERR_FILT_DIV = 1 表示直通，即关闭滤波。 */
-#define LINE_ERR_FILT_DIV  32
+#define LINE_ERR_FILT_DIV  16
 
 /* ---- 轮速目标上限（教程里唯一真正值得抄的工程细节） ------------------
    目标单位是"每 5ms 的编码器计数"，速度环用 SPEED_KFF 把它换成 PWM：
@@ -203,24 +204,24 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    100 表示满舵时前进分量降到 0，半个舵量时只降一半。它跟的是"转向
    有多大"，不是误差有多大——拐点软化之后舵量会饱和，按误差扣速度会
    把最外圈扣得比实际转向更狠。0 = 转弯不减速。 */
-#define LINE_CORNER_DROP  120
+#define LINE_CORNER_DROP  150
 /* Corrections smaller than this do not slow the car down. Without it a
    straight-line weave (corr 12-24, i.e. half a probe slot) also pumps the
    speed up and down, which is a second oscillator feeding the weave. */
 #define LINE_CORNER_MIN   20
 /* 弯道降速的平滑与滞回（见 Line_Control）：瞬时舵量在直线上是"交替大"、
    在弯道里是"持续大"。用 τ≈16ms 的低通 + 30/18 滞回把两者分开，直线完全
-   不降速，弯道照降。FILT_DIV 按 100us 的采样周期算：160 × 100us ≈ 16ms。
+   不降速，弯道照降。FILT_DIV 按 500us 的采样周期算：32 × 500us ≈ 16ms。
    关闭这套（退回瞬时降速）把 LINE_CORNER_ON 设 0 即可。 */
-#define LINE_CORNER_FILT_DIV 160
-#define LINE_CORNER_ON    30
-#define LINE_CORNER_OFF   18
+#define LINE_CORNER_FILT_DIV 32
+#define LINE_CORNER_ON    26
+#define LINE_CORNER_OFF   16
 /* 用户 2026-12-04 的思路：中间三路（bit1/bit2/bit3）同时压线，说明车基本
    骑在线上，这时不叠加记忆斜率/趋势前馈，直接把舵量归零走直线试一下。
    1 = 启用，0 = 退回原来的纯比例控制。 */
 #define LINE_MID3_STRAIGHT 1
 #define DEFAULT_TURN_SCALE 10
-#define LINE_LOST_STOP   LINE_TICKS(1600)  /* 1600ms */
+#define LINE_LOST_STOP   LINE_TICKS(2000)  /* 2000ms total */
 /* Route memory (remember the path, go back to it after losing the line).
    While the line is visible the car keeps the last 640ms of (distance,
    sideways error). When the line disappears the stored trend says where
@@ -249,8 +250,8 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
      LINE_MEM_SPEED    mean speed while following the memory, counts/tick
      LINE_MEM_KP       how hard it turns back onto the remembered route
      LINE_MEM_MAX_ERR  clamp on the predicted error, tenths of a slot */
-#define LINE_MEM_SPEED    SCALE(8)    /* 8 at 100% */
-#define LINE_MEM_KP       SCALE(12)   /* 12 at 100% */
+#define LINE_MEM_SPEED    SCALE(5)    /* 5 at 100%：记忆回切的速度 */
+#define LINE_MEM_KP       SCALE(25)   /* 25 at 100%：丢线时速度低，增益要够 */
 #define LINE_MEM_MAX_ERR  30
 /* Line-lost coasting. The 5-way TCRT5000 is mounted with gaps between
    the probes, so the line really does sit "between" two sensors for a
@@ -262,8 +263,8 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    LINE_MEM_RUN_MS, and stops after LINE_LOST_STOP.
    Raise LINE_HOLD_TICKS for a faster/heavier car, lower it if the car
    over-runs tight turns. */
-#define LINE_HOLD_TICKS  LINE_TICKS(500)   /* 500ms full-speed coast */
-#define LINE_MEM_RUN_MS  800               /* how long the memory steers, ms */
+#define LINE_HOLD_TICKS  LINE_TICKS(250)   /* 250ms low-speed coast */
+#define LINE_MEM_RUN_MS  1500              /* how long the memory steers, ms */
 #define LINE_MEM_TICKS   (LINE_HOLD_TICKS + LINE_TICKS(LINE_MEM_RUN_MS))
 /* 直线丢线的搜索摆动（见 Line_Control 的 g_lost_straight 分支）。
    直线丢线时按记忆一直直走没有意义——只会一直在"丢线"状态里往前蹭。
@@ -275,13 +276,52 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
 #define LOST_STRAIGHT_ERR   10   /* 且 |丢线前误差| <= 一个槽 */
 #define LOST_STRAIGHT_GO_MS 250  /* 先按记忆直行多久 */
 #define LOST_SWING_MS       300  /* 每个方向摆多久 */
-#define LOST_SWING_TURN     18   /* 摆动的 turn100 偏移：18 => 82/118 */
-#define LOST_SWING_SPEED    6    /* 摆动时的速度，编码器计数/5ms */
+#define LOST_SWING_TURN     35   /* 摆动的 turn100 偏移：35 => 65/135 */
+#define LOST_SWING_SPEED    4    /* 摆动时的速度，编码器计数/5ms */
+/* 丢线期间的前进速度与舵量上限：速度必须留在电机死区之上（2~3 计数只有
+   700~1100 PWM，TB6612 带不动，车会趴窝），但又不能按全速滑行。
+   LOCAST 用于直线丢线的直行段，CURVE 用于弯道丢线的连续转向段。 */
+#define LOST_COAST_SPEED    5
+#define LOST_CURVE_SPEED    4
+#define LINE_LOST_TURN_LIM  35
 /* 重见线后舵量归位的时间：丢线期间舵量可能到 172，直接跳回正常值车会
    猛地一甩；这段时间内从"丢线时的舵量"线性过渡到实时算出的舵量。 */
-#define LINE_RECOVER_MS     500
-#define LINE_REVERSE     0
+#define LINE_RECOVER_MS     800
+/* 循迹模块从 5 路换成 Yeabot LineFollower-8CH（8 路）：bit0 = 最左（X1），
+   bit7 = 最右（X8），黑 = 0、白 = 1。8 路时一个"槽距"仍然算 10 个单位，
+   所以误差范围是 ±35（±3.5 个槽）。LINE_REVERSE = 1 会把 8 位整串镜像，
+   模块装反了（车往反方向打舵）时改这一个宏即可。 */
+#define SENSOR_CH        8
+#define SENSOR_MASK      0xFFu
+#define LINE_REVERSE     1
 #define BUTTON_ACTIVE_LOW 0      /* onboard PB15 is active high */
+
+/* ---- 模块物理尺寸（距离参考） ------------------------------------------
+   商品页规格：8 个红外探头、相邻间距 8mm，感知宽度 7×8 = 56mm；标称检测
+   距离 1mm~10cm，装车建议离地 SENSOR_MOUNT_MM 左右（太高副光斑变小、
+   太低容易蹭到胶带）。这组数只当"距离参考"用，不在控制律里硬用：
+   一个探头槽 = 8mm，下面 LINE_EDGE_CONFIRM_MS 就是按"车走过半个槽距要
+   多久"换算出来的，和名义车速绑在一起。 */
+#define SENSOR_PITCH_MM   8
+#define SENSOR_SPAN_MM    (SENSOR_PITCH_MM * (SENSOR_CH - 1))
+#define SENSOR_MOUNT_MM   10
+#define LINE_RUN_MM_S     200     /* 名义车速 0.2m/s，只用于 mm -> ms 换算 */
+/* ---- 检测置信度（抗最远端/附近的孤立误判） ----------------------------
+   现象：直线行驶时 X1/X8（或 X2/X7）偶尔报黑，按满舵算会把车头一甩，
+   而中间几路明明是白的——这是反光/边缘的孤立检测，不是线真的跑到边上。
+   规则（只动最外侧两路，X3~X6 的判定一律不变）：
+     1) 孤立远端（自己黑、更靠中间的邻居也白）+ 中间 X3~X6 有黑：线在中间，
+        孤立远端按反光剔除，置信度 -40；
+     2) 孤立远端单独出现、且上一拍误差还很小（车正走直线）：要连续
+        LINE_EDGE_CONFIRM_TICKS 拍都报黑才采信（半个槽距÷车速 ≈ 20ms），
+        确认前置信度记为低，这一拍不参与控制，保持上一拍输出；
+     3) 其他情况按原逻辑采信，置信度 100。
+   置信度存 g_line_conf（0~100），OLED 第 3 行 C 字段显示。 */
+#define LINE_CONF_MIN        40
+#define LINE_CONF_EDGE_DROP  40
+#define LINE_CONF_EDGE_WAIT  30
+#define LINE_EDGE_CONFIRM_MS     ((SENSOR_PITCH_MM * 1000) / (2 * LINE_RUN_MM_S))
+#define LINE_EDGE_CONFIRM_TICKS  LINE_TICKS(LINE_EDGE_CONFIRM_MS)
 
 /* ---- wheel balance ----------------------------------------------------
    The speed loop drives each wheel to the same count per tick, so what
@@ -414,10 +454,11 @@ TASK LAYER (added 2026-12-03 for competition basic task 1, "S -> E, park"):
    reached. */
 #define E_MAX_MM         4370
 #define TASK_TIMEOUT_TICKS  (45000 / CTRL_PERIOD_MS)  /* 45s = 9000 ticks */
-/* The J event needs 4 of 5 probes black for 3 control ticks in a row.
+/* The J event needs 6 of 8 probes black for 3 control ticks in a row.
    It sweeps the band in ~140ms at 0.21m/s, i.e. ~28 ticks, so 3 is a
-   debounce, not a rate limit. */
-#define J_BLACK_MIN        4
+   debounce, not a rate limit. (Was 4 of 5 with the old 5-way module;
+   with 8 probes 4 would trigger on ordinary curves, so 6 = 75%.) */
+#define J_BLACK_MIN        6
 #define J_HITS_NEEDED      3
 
 /* ---- task state ------------------------------------------------------ */
@@ -502,7 +543,7 @@ static u8 g_running = 0;
    piece says where the route went, so the car can steer back onto it
    instead of coasting off into the outside of the turn. */
 /* The buffer below is touched by both timer handlers: TIM4 appends to it
-   (Path_Record / Path_Latch / Path_Reset from the 10kHz loop) and TIM1
+   (Path_Record / Path_Latch / Path_Reset from the 2kHz loop) and TIM1
    reads it (Path_Record runs from the 5ms loop as well, and reads
    g_line_error10 and the ring indices). TIM1 preempts TIM4, so the whole
    ring must be volatile and every reset must run inside a TIM1 mask —
@@ -531,7 +572,7 @@ static volatile int g_turn_applied = 100; /* slew-limited command actually sent 
 static int g_tgt_acc_a = 0;
 static int g_tgt_acc_b = 0;
 /* 误差低通状态，Q8 定点：值 = 滤波后的 error10 × 256。见 LINE_ERR_FILT_DIV。
-   TIM4 里每拍更新（10kHz），Task_Start（主循环）清零，所以是 volatile；
+   TIM4 里每拍更新（2kHz），Task_Start（主循环）清零，所以是 volatile；
    单字 32 位对齐写是原子的，主循环的清零不需要额外屏蔽。 */
 static volatile s32 g_err_filt_q8 = 0;
 
@@ -548,7 +589,9 @@ static volatile u8  g_task_led_hold = 0; /* 1 = main loop must not blink PA1*/
 static volatile s32 g_odo_counts = 0;    /* signed, LEFT + RIGHT raw counts    */
 static volatile u32 g_task_ticks = 0;    /* 5ms ticks since the start key    */
 static volatile u8  g_black_now = 0;     /* black probes in the last tick    */
-static volatile u8  g_black_hits = 0;    /* consecutive >=4-black ticks      */
+static volatile u8  g_line_conf = 100;   /* 0..100 confidence of last sample */
+static u16 g_edge_cnt[SENSOR_CH];        /* consecutive black samples per probe */
+static volatile u8  g_black_hits = 0;    /* consecutive >=J_BLACK_MIN ticks   */
 static volatile u8  g_j_seen = 0;        /* J3 cross-check latched           */
 static volatile u8  g_cut_done = 0;      /* 1 once the straight run started  */
 static volatile s32 g_cut_odo_mm = 0;
@@ -560,22 +603,40 @@ static void OLED_ShowLineBits(u8 bits)
 {
     u8 i;
 
-    /* Show OUT1..OUT5 from left to right (bit0 first), matching the
-       serial output's b0..b4 order. */
-    for (i = 0; i < 5; i++)
+    /* Show X1..X8 from left to right (bit0 first), matching the
+       serial output's b0..b7 order. */
+    for (i = 0; i < SENSOR_CH; i++)
     {
         OLED_ShowChar(1, 7 + i, (char)('0' + ((bits >> i) & 1)));
     }
 }
 #endif
 
-static u8 Reverse5(u8 s)
+static u8 Reverse8(u8 s)
 {
-    return (u8)(((s & 0x01) << 4) |
-                ((s & 0x02) << 2) |
-                (s & 0x04) |
-                ((s & 0x08) >> 2) |
-                ((s & 0x10) >> 4));
+    return (u8)(((s & 0x01) << 7) |
+                ((s & 0x02) << 5) |
+                ((s & 0x04) << 3) |
+                ((s & 0x08) << 1) |
+                ((s & 0x10) >> 1) |
+                ((s & 0x20) >> 3) |
+                ((s & 0x40) >> 5) |
+                ((s & 0x80) >> 7));
+}
+
+/* 8 路模块在 GPIO 模式下每路输出比较器的开关量，极性沿用原来 5 路模块：
+   检测到黑线输出 0、白底输出 1（0 = 检测到、1 = 未检测到）。探头 LED
+   亮灭和输出电平不是一回事，别按灯猜极性；所有用到黑色的地方都走这个
+   函数，换模块时只改 SENSOR_BLACK_HIGH 一处。 */
+#define SENSOR_BLACK_HIGH 0
+
+static u8 Line_BlackBits(u8 s)
+{
+#if SENSOR_BLACK_HIGH
+    return (u8)(s & SENSOR_MASK);
+#else
+    return (u8)((~s) & SENSOR_MASK);
+#endif
 }
 
 /* ---------------------------------------------------------------------
@@ -735,10 +796,10 @@ static void Task_SetStopOdo(s32 mm)
     g_stop_odo_mm = mm;
 }
 
-/* Black probes in one sample. The probes read white = 1, black = 0. */
+/* Black probes in one sample (the probes read black = 0, white = 1). */
 static u8 Black_Count(u8 line)
 {
-    u8 v = (u8)((~line) & 0x1F);
+    u8 v = Line_BlackBits(line);
     u8 n = 0;
 
     while (v != 0)
@@ -1024,7 +1085,7 @@ static void Timer1_Init(u16 arr, u16 psc)
     TIM_Cmd(TIM1, ENABLE);
 }
 
-/* TIM4: the 100us line-sampling tick (10kHz). Lower preemption priority
+/* TIM4: the 500us line-sampling tick (2kHz). Lower preemption priority
    than TIM1, so it can never delay the speed loop; TIM1 can interrupt it,
    which is harmless because the two only meet through g_speed / g_turn100. */
 static void Timer4_Init(u16 arr, u16 psc)
@@ -1080,23 +1141,23 @@ static int Line_ClampTarget(int t)
 
 /* ---- 软量化：把开关量探头变成“黑覆盖率” --------------------------------
    五路探头是比较器输出，只有 0/1，线压在两个探头中间时误差只能取整槽
-   （10 个单位），那一段就是“没信息”。这里每 100us 采一次，用一阶 IIR
+   （10 个单位），那一段就是“没信息”。这里每 500us 采一次，用一阶 IIR
    统计每路的黑占比 c_i（0..256）：线正好压在探头边缘时比较器会随光照
    和噪声来回翻，占比就给出 0~100% 的连续覆盖度，误差于是能取到两槽之间
    的中间值（例如左右各压 50% 时得到 5 而不是 0 或 10）。
    干净的 0/1 输入只在边缘处才有增益，这正是要补的那一段。
    QTR_SOFT = 0 可退回原来的“命中数取整”。 */
 #define QTR_SOFT          1
-#define QTR_SOFT_SHIFT    3     /* IIR 时间常数 = 2^3 拍 = 0.8ms @10kHz */
+#define QTR_SOFT_SHIFT    1     /* IIR 时间常数 = 2^1 拍 = 1ms @2kHz */
 
-static volatile s16 g_qtr_c[5];
+static volatile s16 g_qtr_c[SENSOR_CH];
 
 static void Qtr_Soft_Update(u8 black)
 {
     int i;
     s16 c;
 
-    for (i = 0; i < 5; i++)
+    for (i = 0; i < SENSOR_CH; i++)
     {
         c = g_qtr_c[i];
         c -= (s16)(c >> QTR_SOFT_SHIFT);          /* 衰减 */
@@ -1107,6 +1168,69 @@ static void Qtr_Soft_Update(u8 black)
         if (c > 256) c = 256;
         g_qtr_c[i] = c;
     }
+}
+
+/* 检测置信度过滤（见 LINE_CONF_* 宏）。输入原始黑位掩码，返回"可信"的
+   黑位掩码，并把本拍置信度写进 g_line_conf。
+   - 只对最外侧两路（X1/X2、X7/X8）做孤立判定，X3~X6 原样放行；
+   - 中间有黑时，孤立远端直接剔除（-40）；
+   - 中间无黑、孤立远端单独出现且上一拍误差很小：先要连续
+     LINE_EDGE_CONFIRM_TICKS 拍确认，确认前返回低置信度，由调用方保持上一拍输出。 */
+static u8 Line_Confidence(u8 black)
+{
+    u8 inner = (u8)(black & 0x3Cu);   /* X3~X6：线在中间的证据 */
+    u8 drop = 0;
+    u8 i;
+    u8 n = 0;
+
+    for (i = 0; i < SENSOR_CH; i++)
+    {
+        if (black & (1 << i))
+        {
+            n++;
+            if (g_edge_cnt[i] < 60000) g_edge_cnt[i]++;
+        }
+        else
+        {
+            g_edge_cnt[i] = 0;
+        }
+    }
+
+    /* 孤立 = 自己黑，且左右相邻两路都白（最外侧只有一侧邻居） */
+    if ((black & 0x01) && !(black & 0x02)) drop |= 0x01;
+    if ((black & 0x02) && !(black & 0x01) && !(black & 0x04)) drop |= 0x02;
+    if ((black & 0x40) && !(black & 0x20) && !(black & 0x80)) drop |= 0x40;
+    if ((black & 0x80) && !(black & 0x40)) drop |= 0x80;
+
+    if (n == 1 && drop && inner == 0)
+    {
+        /* 车正走直线时，最外侧孤零零报黑：先等它连续出现够久再信 */
+        u8 bit = 0;
+
+        for (i = 0; i < SENSOR_CH; i++)
+        {
+            if (black & (1 << i)) { bit = i; break; }
+        }
+        if (abs(g_last_line_error) <= 20 && g_edge_cnt[bit] < LINE_EDGE_CONFIRM_TICKS)
+        {
+            g_line_conf = LINE_CONF_EDGE_WAIT;
+        }
+        else
+        {
+            g_line_conf = 70;
+        }
+        return black;
+    }
+
+    if (drop && inner)
+    {
+        black &= (u8)~drop;
+        g_line_conf = (u8)(100 - LINE_CONF_EDGE_DROP);
+        return black;
+    }
+
+    g_line_conf = (n <= 1) ? 85 : 100;
+    return black;
 }
 
 static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *lost)
@@ -1128,15 +1252,29 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
 
     if (LINE_REVERSE)
     {
-        s = Reverse5(s);
+        s = Reverse8(s);
     }
 
-    black = (u8)((~s) & 0x1F);
-    for (i = 0; i < 5; i++)
+    black = Line_BlackBits(s);
+    /* 置信度过滤：孤立的最外侧误判在这里被剔除或降级（见 Line_Confidence）。
+       置信度不足的采样不当作真实值用，保持上一拍的输出。 */
+    black = Line_Confidence(black);
+    if (g_line_conf < LINE_CONF_MIN)
+    {
+        *speed = g_speed;
+        *turn100 = g_turn100;
+        *err_out = g_last_line_error;
+        *lost = 0;
+        return;
+    }
+    /* 8 路时中心在 3 和 4 之间，所以用"半槽"单位求和：权重 2i-7 = -7..+7，
+       一个槽 = 2，最后 /(2*count) 换算回 10 单位/槽。
+       5 路时同样的式子给 -2..+2、一个槽 = 1，换算回 10 单位/槽。 */
+    for (i = 0; i < SENSOR_CH; i++)
     {
         if (black & (1 << i))
         {
-            sum += (i - 2);
+            sum += (2 * i - (SENSOR_CH - 1));
             count++;
         }
     }
@@ -1193,7 +1331,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
                两个方向都没压到线就停——不要一直直走着"丢线"下去。 */
             if (g_lost_count < LINE_TICKS(LOST_STRAIGHT_GO_MS))
             {
-                *speed = g_last_speed;
+                *speed = LOST_COAST_SPEED;
                 *turn100 = 100;
             }
             else if (g_lost_count < LINE_TICKS(LOST_STRAIGHT_GO_MS + LOST_SWING_MS))
@@ -1214,7 +1352,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
         }
         else if (g_lost_count < LINE_HOLD_TICKS)
         {
-            *speed = g_last_speed;
+            *speed = LOST_CURVE_SPEED;
 #if LINE_COAST_EXTRAP
             /* 基线兼容（LINE_COAST_EXTRAP = 1）：6f247d3 的做法——保持丢线
                那一瞬的舵角。直线时两种写法本来就等价（斜率 0 时下面那个
@@ -1246,6 +1384,10 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
             *turn100 = 100;
         }
 
+        /* 丢线期间限制舵量：车已经偏出线外，满舵只会把它甩得更远。 */
+        if (*turn100 > 100 + LINE_LOST_TURN_LIM) *turn100 = 100 + LINE_LOST_TURN_LIM;
+        if (*turn100 < 100 - LINE_LOST_TURN_LIM) *turn100 = 100 - LINE_LOST_TURN_LIM;
+
         if (*turn100 < LINE_TURN_MIN) *turn100 = LINE_TURN_MIN;
         if (*turn100 > LINE_TURN_MAX) *turn100 = LINE_TURN_MAX;
         return;
@@ -1262,24 +1404,24 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
         s32 num = 0;
         s32 den = 0;
 
-        for (i = 0; i < 5; i++)
+        for (i = 0; i < SENSOR_CH; i++)
         {
-            num += (s32)(i - 2) * g_qtr_c[i];
+            num += (s32)(2 * i - (SENSOR_CH - 1)) * g_qtr_c[i];
             den += g_qtr_c[i];
         }
         if (den > 0)
         {
-            if (num >= 0) error10 = (int)((num * 10 + den / 2) / den);
-            else          error10 = (int)((num * 10 - den / 2) / den);
+            if (num >= 0) error10 = (int)((num * 5 + den / 2) / den);
+            else          error10 = (int)((num * 5 - den / 2) / den);
         }
         else
         {
-            error10 = (sum * 10) / count;   /* 窗口里没有黑：退回整槽 */
+            error10 = (sum * 5) / count;   /* 窗口里没有黑：退回整槽 */
         }
     }
     else
     {
-        error10 = (sum * 10) / count;
+        error10 = (sum * 5) / count;
     }
 
     /* 一阶低通（见 LINE_ERR_FILT_DIV）：数字探头卡在两档中间时读数会来回跳
@@ -1323,7 +1465,7 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     /* 中间三路同时压线 = 车基本骑在线上。这时如果还按记忆斜率/趋势前馈
        继续拧，反而会把车往弯里带；直接走直线，等线偏到边上再交给正常
        比例控制。开关见 LINE_MID3_STRAIGHT。 */
-    if (LINE_MID3_STRAIGHT && (black & 0x0E) == 0x0E)
+    if (LINE_MID3_STRAIGHT && (black & 0x3C) == 0x3C)   /* 8 路时的中间四路 */
     {
         *turn100 = 100;
         g_recover_left = 0;   /* 不再从丢线时的舵量慢慢放回 */
@@ -1408,8 +1550,8 @@ static void Line_Control(u8 raw, int *speed, int *turn100, int *err_out, u8 *los
     }
 }
 
-/* 100us tick (10kHz): sample the five probes and run the whole steering
-   decision. Only six GPIO reads and a handful of integer ops, so 10kHz
+/* 500us tick (2kHz): sample the eight probes and run the whole steering
+   decision. Only eight GPIO reads and a handful of integer ops, so 2kHz
    still costs a few percent of the CPU and the car sees a bend within a
    tenth of a millisecond. */
 void TIM4_IRQHandler(void)
@@ -1428,8 +1570,8 @@ void TIM4_IRQHandler(void)
             /* 软量化要在控制律之前更新：这一拍的黑覆盖率也参与本次误差计算 */
             u8 rb = g_line;
 
-            if (LINE_REVERSE) rb = Reverse5(rb);
-            Qtr_Soft_Update((u8)((~rb) & 0x1F));
+            if (LINE_REVERSE) rb = Reverse8(rb);
+            Qtr_Soft_Update(Line_BlackBits(rb));
         }
         Line_Control(g_line, &speed, &turn100, &error, &lost);
 
@@ -1592,10 +1734,29 @@ void TIM1_UP_IRQHandler(void)
         {
             int ta;
             int tb;
+            int vmean;
+            int diff;
+            int tleft;
+            int tright;
+            int dhalf;
+
+            /* 差速用基速算，不跟着降速一起缩——这是"越靠外圈，转得越猛、
+               前进越少"的关键：speed 已经被 LINE_CORNER_DROP 压过低，如果
+               再拿它算差速，内轮一减速差速也一起没了。turn100 偏离 100 多少，
+               差速就从基速里拿多少（满偏 42 → 差速 6 个计数，内轮可以停）。 */
+            vmean = speed;
+            diff  = (g_base * (turn100 - 100) * 18) / 1000;
+            /* 半差速四舍五入：diff/2 直接整除会把 ±1 的差速截成 0，
+               小误差时就没有修正了。 */
+            dhalf = (diff >= 0) ? (diff + 1) / 2 : (diff - 1) / 2;
+            tleft = vmean - dhalf;
+            tright = vmean + dhalf;
+            if (tleft < 0) tleft = 0;
+            if (tright < 0) tright = 0;
 
             /* Q4 accumulate, then take the integer part and keep the rest. */
-            g_tgt_acc_a += (speed * (200 - turn100) * 16) / 100;
-            g_tgt_acc_b += (speed * turn100 * 16) / 100;
+            g_tgt_acc_a += tleft * 16;
+            g_tgt_acc_b += tright * 16;
 
             ta = g_tgt_acc_a / 16;
             tb = g_tgt_acc_b / 16;
@@ -1828,11 +1989,11 @@ int main(void)
     OLED_Clear();
 
     Timer1_Init((u16)(CTRL_PERIOD_MS * 10 - 1), 7199);
-    Timer4_Init((u16)(100000 / LINE_TICK_HZ - 1), LINE_TIM_PSC);  /* 100kHz / 10 = 10kHz */
+    Timer4_Init((u16)(100000 / LINE_TICK_HZ - 1), LINE_TIM_PSC);  /* 100kHz / 50 = 2kHz */
 
     LOG("\r\nFire expansion line-follow\r\n");
     LOG("Motor: PB10/PB11/PA4/PA5/PB8/PB9\r\n");
-    LOG("Line: PB5/PB12/PA8/PB13/PB14\r\n");
+    LOG("Line: PB5/PB12/PA8/PB13/PB14/PA9/PA10/PA11 (8ch)\r\n");
     LOG("Debug UART: USART1 PA9/PA10, 115200\r\n");
     LOG("Encoder A: PB6/PB7, encoder B: PA6/PA7\r\n");
     LOG("Button: onboard PB15, active high\r\n");
@@ -1863,20 +2024,23 @@ int main(void)
 #endif
 
 #if USE_SERIAL
-        /* Print the 5 line-sensor bits and PID state every 100ms.
-           b0..b4 correspond to OUT1..OUT5; white = 1, black = 0. */
+        /* Print the 8 line-sensor bits and PID state every 100ms.
+           b0..b7 correspond to X1..X8; black = 0, white = 1. */
         if (++dbg_div >= 5)
         {
             u8 line_now = g_line;
 
             dbg_div = 0;
-            printf("line=0x%02X %d%d%d%d%d run=%d base=%d lost=%d err=%d spd=%d turn=%d encA=%d encB=%d outA=%d outB=%d\r\n",
+            printf("line=0x%02X %d%d%d%d%d%d%d%d run=%d base=%d lost=%d err=%d spd=%d turn=%d encA=%d encB=%d outA=%d outB=%d\r\n",
                    line_now,
                    (line_now >> 0) & 1,
                    (line_now >> 1) & 1,
                    (line_now >> 2) & 1,
                    (line_now >> 3) & 1,
                    (line_now >> 4) & 1,
+                   (line_now >> 5) & 1,
+                   (line_now >> 6) & 1,
+                   (line_now >> 7) & 1,
                    g_running, g_base, g_lost, g_error, g_speed, g_turn100,
                    g_encA, g_encB, g_outA, g_outB);
         }
@@ -1928,13 +2092,13 @@ int main(void)
                 Disp_Blank(l3);
                 Disp_Blank(l4);
 
-                /* T:LINE RUN J0 - phase, run state, J3 seen */
+                /* T:LINE RUN E-35 - phase, run state, line error /10 */
                 Disp_Text(l1, 1, "T:");
                 Disp_Text(l1, 3, Task_PhaseName(g_task_phase));
                 Disp_Text(l1, 9, g_task_active ? "RUN "
                                  : (g_task_led_hold ? "HOLD" : "IDLE"));
-                Disp_Text(l1, 14, "J");
-                Disp_Num(l1, 15, g_j_seen, 1);
+                Disp_Text(l1, 13, "E");
+                Disp_Num(l1, 14, g_line_error10, 3);
 
                 /* D:4102 S:4459  (current odometer, planned brake point) */
                 Disp_Text(l2, 1, "D:");
@@ -1942,19 +2106,14 @@ int main(void)
                 Disp_Text(l2, 7, " S:");
                 Disp_Num(l2, 10, g_stop_odo_mm, 4);
 
-                /* L:11111 N0 E: 0 (bits, black probes, line error) */
+                /* L:11111111 C100 (8 probe bits, confidence) */
                 Disp_Text(l3, 1, "L:");
-                for (i = 0; i < 5; i++)
+                for (i = 0; i < SENSOR_CH; i++)
                 {
                     l3[2 + i] = (char)('0' + ((g_line >> i) & 1));
                 }
-                Disp_Text(l3, 8, " N");
-                Disp_Num(l3, 10, g_black_now, 1);
-                Disp_Text(l3, 11, " E");
-                /* 显示 g_line_error10（0.1 个探头的细分误差）：软量化生效时
-                   这里会出现 5 / -5 这种介于两槽之间的值，整槽取整时只有
-                   0、±10、±20。 */
-                Disp_Num(l3, 13, g_line_error10, 3);
+                Disp_Text(l3, 11, " C");
+                Disp_Num(l3, 13, g_line_conf, 3);
 
                 /* A:76341 B:76312 (SA/SB totals: wheel-speed balancing and
                    the one-metre hand-push calibration both need these). */
