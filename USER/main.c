@@ -57,7 +57,7 @@ Button: PB15 onboard, active high.
 #define DEFAULT_SPEED_KP 24.0f
 #define DEFAULT_SPEED_KI 5.0f
 #define LEFT_RIGHT_SWAP  0
-#define LINE_REVERSE     0
+#define LINE_REVERSE     1
 #define BUTTON_ACTIVE_LOW 0
 #define ENC_A_DEBUG      0
 
