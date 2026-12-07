@@ -2,7 +2,7 @@
 #define __PID_H
 
 /* Feed-forward gain: PWM = SPEED_KFF * target + incremental PI.
-   At target 20 counts/10ms this gives about 3600 PWM, which is close
+   At target 10 counts/5ms this gives about 3600 PWM, which is close
    to the steady-state output of the working speed loop. The PI then
    only has to trim the left/right difference. */
 #ifndef SPEED_KFF
@@ -13,10 +13,10 @@ typedef struct
 {
     float kp;
     float ki;
-    int target;
+    float target; /* Encoder counts per speed-loop tick. */
     int measured;
     float output;
-    int last_error;
+    float last_error;
     int out_max;
 } SpeedPID;
 
