@@ -123,6 +123,12 @@ volatile int g_outA = 0;
 volatile int g_outB = 0;
 static volatile u8 g_running = 0;
 
+/* "Arrived" indicator latch: set once LINE_FINISHED is reached, cleared by
+   SetRunSpeed(). Purely an output flag; it never feeds back into control. */
+static volatile u8 g_done_latched = 0;
+static u8 g_done_logged = 0;
+static u8 g_done_div = 0;
+
 static LineSampler line_sampler;
 static LineFollow line_follow;
 
@@ -161,6 +167,32 @@ static void Heartbeat_Init(void)
     GPIO_Init(GPIOA, &GPIO_InitStructure);
 
     GPIO_SetBits(GPIOA, GPIO_Pin_1);
+}
+
+static void Led_Done_Set(uint8_t on)
+{
+    if (on) GPIO_ResetBits(GPIOA, GPIO_Pin_15);
+    else    GPIO_SetBits(GPIOA, GPIO_Pin_15);
+}
+
+/* PA15 "arrived" light for problem 1, driving an external LED.
+   Active low: low = lit, high = off.
+   PA15 is JTDI; encoder.c already runs GPIO_Remap_SWJ_JTAGDisable (SWD kept)
+   before this init, so PA15 is a plain GPIO here. TIM2 uses partial remap 2,
+   so PA15 is not a TIM2 pin either.
+   Not hooked into the control flow yet; see the TODO in the TIM1 ISR. */
+static void Led_Done_Init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_15;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_2MHz;
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
+
+    Led_Done_Set(0);
 }
 
 /* Control timer. TIM2 is PWM, TIM3 is encoder B, so use TIM1. */
@@ -269,6 +301,13 @@ void TIM1_UP_IRQHandler(void)
             SpeedPID_Reset(&pidA);
             SpeedPID_Reset(&pidB);
         }
+        /* "Arrived" indicator: PA15 low lights the external LED (LED between VCC
+           and PA15). Latch it here; SetRunSpeed() clears it on the next start. */
+        if (line_follow.state != previous_state && line_follow.state == LINE_FINISHED)
+        {
+            g_done_latched = 1;
+            Led_Done_Set(1);
+        }
         g_line_state = line_follow.state;
         g_lost_ms = (u16)(line_follow.lost_ticks * CTRL_PERIOD_MS);
         g_lost = line_follow.lost_ticks != 0;
@@ -326,6 +365,9 @@ static void SetRunSpeed(int base)
     else Motor_Stop();
     g_base = base;
     g_running = (u8)(base > 0);
+    g_done_latched = 0;
+    g_done_logged = 0;
+    Led_Done_Set(0);   /* standby / not arrived: PA15 high, LED off */
 
     __set_PRIMASK(irq_mask);
 }
@@ -463,6 +505,7 @@ int main(void)
 #endif
 
     Heartbeat_Init();
+    Led_Done_Init();
 #if USE_SERIAL
     uart_init(115200);
 #endif
@@ -581,6 +624,23 @@ int main(void)
                 OLED_ShowNum(4, 12, g_encB_total % 10000, 4);
             }
 #endif
+        }
+
+        /* Arrived indicator: PA15 blinks at ~2 Hz once LINE_FINISHED is reached.
+           Standby is high (LED off); SetRunSpeed() clears the latch. */
+        if (g_done_latched)
+        {
+            if (++g_done_div >= 25)
+            {
+                g_done_div = 0;
+                GPIO_WriteBit(GPIOA, GPIO_Pin_15,
+                              (BitAction)(1 - GPIO_ReadOutputDataBit(GPIOA, GPIO_Pin_15)));
+            }
+            if (!g_done_logged)
+            {
+                g_done_logged = 1;
+                LOG("ARRIVED: PA15 blinking\r\n");
+            }
         }
 
         if (g_running)

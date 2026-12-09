@@ -27,6 +27,7 @@ X7              PA10           通信接口3（拔掉 J5 7-8/9-10 CH340 跳帽�
 X8（最右）      PA11           通信接口3（原预留引脚改作 X8）
 按键            PB15           扩展板板载按键，按下为高
 心跳            PA1            核心板红色 LED
+完成指示        PA15           外接 LED（低电平亮、高电平灭）；J31 第 11 脚 / 超声波 J28 第 2 脚；JTAG 已关，PA15 为普通 IO（点亮逻辑暂未接入流程）
 OLED SCL        PB6            扩展板 OLED 座（3V3、GND、B6、B7）
 OLED SDA        PB7            扩展板 OLED 座
 USART2_TX       PA2            J30 第 12 脚，接 OpenMV P5/RX（固件待接入）
